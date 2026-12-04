@@ -249,6 +249,7 @@ export interface HudSnapshot {
   foodCooldown: number;
   enemiesCount: number;
   lastSavedAt: number | null;
+  zoom: number;
 }
 
 export interface SerializedWorld {

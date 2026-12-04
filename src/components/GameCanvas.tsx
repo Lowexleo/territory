@@ -56,30 +56,59 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ engine, screenState }) =
       engine.clearInputs();
     };
 
-    const onMouseMove = (e: MouseEvent) => {
-      const rect = canvas.getBoundingClientRect();
-      engine.mouseScreenX = e.clientX - rect.left;
-      engine.mouseScreenY = e.clientY - rect.top;
-    };
+    let activeTouchAimPointerId: number | null = null;
 
-    const onMouseDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (screenRef.current !== 'PLAYING') return;
       const rect = canvas.getBoundingClientRect();
-      engine.mouseScreenX = e.clientX - rect.left;
-      engine.mouseScreenY = e.clientY - rect.top;
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
 
-      if (e.button === 0) {
-        engine.mouseLeftDown = true;
-        engine.triggerLeftAttackOrStartMining();
-      } else if (e.button === 2) {
-        engine.mouseRightDown = true;
-        engine.handleRightClick();
+      if (e.pointerType === 'mouse') {
+        engine.setMouseScreen(sx, sy);
+        if (e.button === 0) {
+          engine.mouseLeftDown = true;
+          engine.triggerLeftAttackOrStartMining();
+        } else if (e.button === 2) {
+          engine.mouseRightDown = true;
+          engine.handleRightClick();
+        }
+      } else {
+        activeTouchAimPointerId = e.pointerId;
+        try {
+          canvas.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignorar si el navegador no permite captura
+        }
+        engine.setTouchAimScreen(sx, sy);
       }
     };
 
-    const onMouseUp = (e: MouseEvent) => {
-      if (e.button === 0) engine.mouseLeftDown = false;
-      if (e.button === 2) engine.mouseRightDown = false;
+    const onPointerMove = (e: PointerEvent) => {
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+
+      if (e.pointerType === 'mouse') {
+        engine.setMouseScreen(sx, sy);
+      } else if (e.pointerId === activeTouchAimPointerId) {
+        engine.setTouchAimScreen(sx, sy);
+      }
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (e.pointerType === 'mouse') {
+        if (e.button === 0) engine.mouseLeftDown = false;
+        if (e.button === 2) engine.mouseRightDown = false;
+      } else if (e.pointerId === activeTouchAimPointerId) {
+        activeTouchAimPointerId = null;
+      }
+    };
+
+    const onPointerCancel = (e: PointerEvent) => {
+      if (e.pointerId === activeTouchAimPointerId) {
+        activeTouchAimPointerId = null;
+      }
     };
 
     const onWheel = (e: WheelEvent) => {
@@ -94,9 +123,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ engine, screenState }) =
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onBlur);
-    canvas.addEventListener('mousemove', onMouseMove);
-    canvas.addEventListener('mousedown', onMouseDown);
-    window.addEventListener('mouseup', onMouseUp);
+    canvas.addEventListener('pointerdown', onPointerDown);
+    canvas.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
     canvas.addEventListener('wheel', onWheel, { passive: true });
     canvas.addEventListener('contextmenu', onContextMenu);
 
@@ -122,9 +152,10 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ engine, screenState }) =
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onBlur);
-      canvas.removeEventListener('mousemove', onMouseMove);
-      canvas.removeEventListener('mousedown', onMouseDown);
-      window.removeEventListener('mouseup', onMouseUp);
+      canvas.removeEventListener('pointerdown', onPointerDown);
+      canvas.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
       canvas.removeEventListener('wheel', onWheel);
       canvas.removeEventListener('contextmenu', onContextMenu);
     };
@@ -133,7 +164,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ engine, screenState }) =
   return (
     <canvas
       ref={canvasRef}
-      className="block w-full h-full cursor-crosshair pixelated"
+      className="block w-full h-full cursor-crosshair pixelated touch-control"
     />
   );
 };

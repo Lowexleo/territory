@@ -22,6 +22,7 @@ const INITIAL_HUD: HudSnapshot = {
   foodCooldown: 0,
   enemiesCount: 0,
   lastSavedAt: null,
+  zoom: 1,
 };
 
 export default function App() {

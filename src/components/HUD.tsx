@@ -1,20 +1,28 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   Backpack,
   Flame,
+  Gamepad2,
   Hammer,
+  Hand,
   Heart,
   Moon,
+  Pickaxe,
   RotateCcw,
   Save,
   Sun,
+  Swords,
   Utensils,
   Volume2,
   VolumeX,
   X,
+  ZoomIn,
 } from 'lucide-react';
 import { soundEngine } from '../game/audio';
 import { GameEngine } from '../game/engine';
@@ -44,11 +52,51 @@ function formatClock(timeOfDay: number): string {
   return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}`;
 }
 
+function detectTouchDevice(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    'ontouchstart' in window ||
+    navigator.maxTouchPoints > 0 ||
+    window.matchMedia('(pointer: coarse)').matches ||
+    window.innerWidth < 768
+  );
+}
+
 export const HUD: React.FC<HUDProps> = ({ engine, hud }) => {
   const [selectedSlotRef, setSelectedSlotRef] = useState<SlotSelection | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState(false);
   const [muted, setMuted] = useState(soundEngine.muted);
+  const [touchEnabled, setTouchEnabled] = useState<boolean>(() => detectTouchDevice());
+
+  // Estado visual de botones táctiles multi-touch
+  const [moveVisualDir, setMoveVisualDir] = useState<-1 | 0 | 1>(0);
+  const [jumpPressed, setJumpPressed] = useState(false);
+  const [primaryPressed, setPrimaryPressed] = useState(false);
+  const [secondaryPressed, setSecondaryPressed] = useState(false);
+
+  const dpadRef = useRef<HTMLDivElement | null>(null);
+  const movePointerIdRef = useRef<number | null>(null);
+  const jumpPointerIdRef = useRef<number | null>(null);
+  const primaryPointerIdRef = useRef<number | null>(null);
+  const secondaryPointerIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    engine?.setTouchControlsActive(touchEnabled);
+  }, [engine, touchEnabled]);
+
+  useEffect(() => {
+    if (hud.inventoryOpen) {
+      movePointerIdRef.current = null;
+      jumpPointerIdRef.current = null;
+      primaryPointerIdRef.current = null;
+      secondaryPointerIdRef.current = null;
+      setMoveVisualDir(0);
+      setJumpPressed(false);
+      setPrimaryPressed(false);
+      setSecondaryPressed(false);
+    }
+  }, [hud.inventoryOpen]);
 
   const atlas = useMemo(() => {
     if (typeof document === 'undefined') return null;
@@ -157,6 +205,114 @@ export const HUD: React.FC<HUDProps> = ({ engine, hud }) => {
     }
   };
 
+  // Lógica del Pad Izquierdo con deslizamiento fluido entre Izquierda y Derecha
+  const computeDpadDirection = (clientX: number, clientY: number): -1 | 0 | 1 => {
+    const pad = dpadRef.current;
+    if (!pad) return 0;
+    const rect = pad.getBoundingClientRect();
+    const margin = 26;
+    if (
+      clientX < rect.left - margin ||
+      clientX > rect.right + margin ||
+      clientY < rect.top - margin ||
+      clientY > rect.bottom + margin
+    ) {
+      return 0;
+    }
+    return clientX < rect.left + rect.width / 2 ? -1 : 1;
+  };
+
+  const handleDpadPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    movePointerIdRef.current = e.pointerId;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignorar si no soporta captura
+    }
+    const dir = computeDpadDirection(e.clientX, e.clientY);
+    setMoveVisualDir(dir);
+    engine?.setTouchMove(dir);
+  };
+
+  const handleDpadPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (movePointerIdRef.current !== e.pointerId) return;
+    e.preventDefault();
+    const dir = computeDpadDirection(e.clientX, e.clientY);
+    setMoveVisualDir(dir);
+    engine?.setTouchMove(dir);
+  };
+
+  const handleDpadPointerRelease = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (movePointerIdRef.current !== e.pointerId) return;
+    movePointerIdRef.current = null;
+    setMoveVisualDir(0);
+    engine?.setTouchMove(0);
+  };
+
+  // Botón táctil Saltar
+  const handleJumpDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    jumpPointerIdRef.current = e.pointerId;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignorar
+    }
+    setJumpPressed(true);
+    engine?.setTouchJump(true);
+  };
+
+  const handleJumpUp = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (jumpPointerIdRef.current !== e.pointerId) return;
+    jumpPointerIdRef.current = null;
+    setJumpPressed(false);
+    engine?.setTouchJump(false);
+  };
+
+  // Botón táctil Atacar / Minar (mantener presionado = auto-swing / minería continua)
+  const handlePrimaryDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    primaryPointerIdRef.current = e.pointerId;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignorar
+    }
+    setPrimaryPressed(true);
+    engine?.setTouchPrimaryAction(true);
+  };
+
+  const handlePrimaryUp = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (primaryPointerIdRef.current !== e.pointerId) return;
+    primaryPointerIdRef.current = null;
+    setPrimaryPressed(false);
+    engine?.setTouchPrimaryAction(false);
+  };
+
+  // Botón táctil Usar / Colocar
+  const handleSecondaryDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    secondaryPointerIdRef.current = e.pointerId;
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignorar
+    }
+    setSecondaryPressed(true);
+    engine?.triggerTouchSecondaryAction();
+  };
+
+  const handleSecondaryUp = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (secondaryPointerIdRef.current !== e.pointerId) return;
+    secondaryPointerIdRef.current = null;
+    setSecondaryPressed(false);
+  };
+
   const inspectedSlot = useMemo(() => {
     if (selectedSlotRef?.source === 'chest' && hud.activeChestSlots) {
       return {
@@ -176,120 +332,211 @@ export const HUD: React.FC<HUDProps> = ({ engine, hud }) => {
     ? ITEM_DEFS[inspectedSlot.slot.itemId]
     : null;
 
-  return (
-    <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-4">
-      {/* Barra superior: Vida/Reloj a la izquierda y Acciones a la derecha */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        {/* Panel de estado del jugador */}
-        <div className="pointer-events-auto bg-slate-900/90 border border-slate-700/80 rounded-lg px-4 py-2.5 shadow-lg backdrop-blur-sm min-w-[270px]">
-          <div className="flex items-center justify-between gap-4 mb-1.5">
-            <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
-              <Heart className="w-4 h-4 text-rose-500 fill-rose-500 shrink-0" />
-              <span className="font-mono-tabular">
-                HP: {hud.hp}/{hud.maxHp}
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5 text-xs text-slate-300 font-mono-tabular">
-              {isDay ? (
-                <Sun className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              ) : (
-                <Moon className="w-3.5 h-3.5 text-sky-300 shrink-0" />
-              )}
-              <span>Día {hud.dayCount}</span>
-              <span aria-hidden="true">·</span>
-              <span>{formatClock(hud.timeOfDay)}</span>
-            </div>
-          </div>
+  const isSwordEquipped = activeItemDef?.category === 'sword';
+  const primaryLabel = isSwordEquipped ? 'Atacar' : 'Minar';
+  const secondaryLabel =
+    activeItemDef?.category === 'consumable'
+      ? 'Comer'
+      : activeItemDef?.placesTile !== undefined
+      ? 'Poner'
+      : 'Usar';
 
-          <div className="w-full h-2.5 bg-slate-800 rounded overflow-hidden border border-slate-700">
-            <div
-              className={`h-full transition-all duration-150 ${
-                hpPct > 35 ? 'bg-rose-500' : 'bg-amber-500'
+  const renderHotbar = (compact: boolean) => (
+    <div className="flex flex-col items-center gap-1 max-w-full">
+      <div className="text-[11px] sm:text-xs font-semibold text-slate-100 bg-slate-900/85 border border-slate-700/70 px-2.5 py-0.5 rounded-md shadow truncate max-w-[260px]">
+        {activeItemDef ? activeItemDef.name : 'Mano vacía'}
+      </div>
+
+      <div className="pointer-events-auto touch-control flex items-center gap-1 sm:gap-1.5 p-1 sm:p-1.5 rounded-xl bg-slate-900/90 border border-slate-700/80 shadow-xl backdrop-blur-sm max-w-[calc(100vw-1.5rem)] overflow-x-auto">
+        {hud.inventory.slice(0, HOTBAR_SIZE).map((slot, idx) => {
+          const isSelected = hud.selectedSlot === idx;
+          const def = slot.itemId ? ITEM_DEFS[slot.itemId] : null;
+          return (
+            <button
+              key={idx}
+              type="button"
+              onClick={(e) => handleInventorySlotClick(idx, e)}
+              title={def ? def.name : `Casilla ${idx + 1}`}
+              className={`relative shrink-0 rounded-lg border-2 flex items-center justify-center transition-transform cursor-pointer ${
+                compact ? 'w-10 h-10' : 'w-12 h-12'
+              } ${
+                isSelected
+                  ? 'border-amber-400 bg-slate-800 -translate-y-0.5 shadow-md'
+                  : 'border-slate-700 bg-slate-900/80 hover:border-slate-500'
               }`}
-              style={{ width: `${hpPct}%` }}
-            />
+            >
+              <span className="absolute top-0.5 left-1 text-[9px] sm:text-[10px] text-slate-400 font-mono-tabular">
+                {idx + 1}
+              </span>
+              {slot.itemId && atlas && (
+                <img
+                  src={atlas.itemDataUrls[slot.itemId]}
+                  alt={def?.name ?? slot.itemId}
+                  className={`${compact ? 'w-6 h-6' : 'w-7 h-7'} pixelated pointer-events-none`}
+                />
+              )}
+              {slot.count > 1 && (
+                <span className="absolute bottom-0.5 right-1 text-[10px] sm:text-[11px] font-bold text-white font-mono-tabular drop-shadow">
+                  {slot.count}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="pointer-events-none fixed inset-0 z-20 flex flex-col justify-between p-2.5 sm:p-4 select-none">
+      {/* Zona superior: Vida/Reloj + Botones de utilidad + Hotbar móvil compacta */}
+      <div className="flex flex-col gap-2">
+        <div className="flex flex-wrap items-start justify-between gap-2 sm:gap-4">
+          {/* Panel de estado del jugador */}
+          <div className="pointer-events-auto bg-slate-900/90 border border-slate-700/80 rounded-lg px-3 py-2 sm:px-4 sm:py-2.5 shadow-lg backdrop-blur-sm min-w-[205px] sm:min-w-[270px]">
+            <div className="flex items-center justify-between gap-3 mb-1">
+              <div className="flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-slate-100">
+                <Heart className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-rose-500 fill-rose-500 shrink-0" />
+                <span className="font-mono-tabular">
+                  HP: {hud.hp}/{hud.maxHp}
+                </span>
+              </div>
+              <div className="flex items-center gap-1 text-[11px] sm:text-xs text-slate-300 font-mono-tabular">
+                {isDay ? (
+                  <Sun className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                ) : (
+                  <Moon className="w-3.5 h-3.5 text-sky-300 shrink-0" />
+                )}
+                <span>Día {hud.dayCount}</span>
+                <span aria-hidden="true">·</span>
+                <span>{formatClock(hud.timeOfDay)}</span>
+              </div>
+            </div>
+
+            <div className="w-full h-2 sm:h-2.5 bg-slate-800 rounded overflow-hidden border border-slate-700">
+              <div
+                className={`h-full transition-all duration-150 ${
+                  hpPct > 35 ? 'bg-rose-500' : 'bg-amber-500'
+                }`}
+                style={{ width: `${hpPct}%` }}
+              />
+            </div>
+
+            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] sm:text-xs text-slate-400">
+              <span>{hud.depthLabel}</span>
+              {hud.nearWorkbench && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-amber-300">Mesa cerca</span>
+                </>
+              )}
+              {hud.nearFurnace && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-orange-300">Horno cerca</span>
+                </>
+              )}
+            </div>
           </div>
 
-          <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-slate-400">
-            <span>{hud.depthLabel}</span>
-            {hud.nearWorkbench && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="text-amber-300">Mesa cerca</span>
-              </>
-            )}
-            {hud.nearFurnace && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span className="text-orange-300">Horno cerca</span>
-              </>
-            )}
+          {/* Botones de utilidad + Toggle táctil y Zoom */}
+          <div className="pointer-events-auto flex flex-wrap items-center justify-end gap-1.5 sm:gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedSlotRef(null);
+                engine?.toggleInventory();
+              }}
+              className={`flex items-center gap-1.5 px-2.5 py-2 sm:px-3 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                hud.inventoryOpen
+                  ? 'bg-amber-500 text-slate-950 border-amber-400'
+                  : 'bg-slate-900/90 text-slate-100 border-slate-700/80 hover:bg-slate-800'
+              }`}
+            >
+              <Backpack className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">Inventario (E)</span>
+              <span className="sm:hidden">Mochila</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => engine?.cycleZoom()}
+              title="Cambiar nivel de zoom"
+              className="flex items-center gap-1 px-2.5 py-2 text-xs font-semibold rounded-lg bg-slate-900/90 text-slate-100 border border-slate-700/80 hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer font-mono-tabular"
+            >
+              <ZoomIn className="w-4 h-4 shrink-0 text-sky-400" />
+              <span>{hud.zoom}x</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleSave}
+              title="Guardar partida"
+              className="flex items-center gap-1.5 px-2.5 py-2 sm:px-3 text-xs font-semibold rounded-lg bg-slate-900/90 text-slate-100 border border-slate-700/80 hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Save className="w-4 h-4 shrink-0 text-emerald-400" />
+              <span className="hidden sm:inline">{saveFeedback ? 'Guardado' : 'Guardar'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setTouchEnabled((prev) => !prev)}
+              title={touchEnabled ? 'Ocultar controles táctiles' : 'Mostrar controles táctiles'}
+              className={`flex items-center gap-1.5 px-2.5 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                touchEnabled
+                  ? 'bg-sky-500/20 text-sky-300 border-sky-400/60'
+                  : 'bg-slate-900/90 text-slate-300 border-slate-700/80 hover:bg-slate-800'
+              }`}
+            >
+              <Gamepad2 className="w-4 h-4 shrink-0" />
+              <span className="hidden md:inline">Táctil</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleReset}
+              title="Crear nuevo mundo"
+              className={`flex items-center gap-1.5 px-2.5 py-2 sm:px-3 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                confirmReset
+                  ? 'bg-rose-600 text-white border-rose-500 hover:bg-rose-500'
+                  : 'bg-slate-900/90 text-slate-200 border-slate-700/80 hover:bg-slate-800'
+              }`}
+            >
+              <RotateCcw className="w-4 h-4 shrink-0" />
+              <span className="hidden md:inline">
+                {confirmReset ? 'Confirmar reinicio' : 'Nuevo Mundo'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleMute}
+              aria-label={muted ? 'Activar sonido' : 'Silenciar sonido'}
+              className="p-2 rounded-lg bg-slate-900/90 text-slate-200 border border-slate-700/80 hover:bg-slate-800 transition-colors cursor-pointer"
+            >
+              {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
+            </button>
           </div>
         </div>
 
-        {/* Botones de utilidad */}
-        <div className="pointer-events-auto flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => {
-              setSelectedSlotRef(null);
-              engine?.toggleInventory();
-            }}
-            className={`flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              hud.inventoryOpen
-                ? 'bg-amber-500 text-slate-950 border-amber-400'
-                : 'bg-slate-900/90 text-slate-100 border-slate-700/80 hover:bg-slate-800'
-            }`}
-          >
-            <Backpack className="w-4 h-4 shrink-0" />
-            <span>Inventario (E)</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleSave}
-            className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg bg-slate-900/90 text-slate-100 border border-slate-700/80 hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-          >
-            <Save className="w-4 h-4 shrink-0 text-emerald-400" />
-            <span>{saveFeedback ? 'Guardado' : 'Guardar'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleReset}
-            className={`flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              confirmReset
-                ? 'bg-rose-600 text-white border-rose-500 hover:bg-rose-500'
-                : 'bg-slate-900/90 text-slate-200 border-slate-700/80 hover:bg-slate-800'
-            }`}
-          >
-            <RotateCcw className="w-4 h-4 shrink-0" />
-            <span>{confirmReset ? 'Confirmar reinicio' : 'Nuevo Mundo'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={handleToggleMute}
-            aria-label={muted ? 'Activar sonido' : 'Silenciar sonido'}
-            className="p-2 rounded-lg bg-slate-900/90 text-slate-200 border border-slate-700/80 hover:bg-slate-800 transition-colors cursor-pointer"
-          >
-            {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-          </button>
-        </div>
+        {/* En modo táctil, ubicar la hotbar compacta arriba al centro para evitar solaparse con los pads inferiores */}
+        {touchEnabled && !hud.inventoryOpen && (
+          <div className="flex justify-center pt-0.5">{renderHotbar(true)}</div>
+        )}
       </div>
 
       {/* Modal de Inventario, Cofre y Crafteo (E / Esc) */}
       {hud.inventoryOpen && (
-        <div className="pointer-events-auto self-center w-full max-w-4xl bg-slate-900/95 border border-slate-700 rounded-xl p-5 shadow-2xl backdrop-blur-md">
+        <div className="pointer-events-auto self-center w-full max-w-4xl max-h-[82vh] overflow-y-auto bg-slate-900/95 border border-slate-700 rounded-xl p-4 sm:p-5 shadow-2xl backdrop-blur-md">
           <div className="flex items-center justify-between pb-3 mb-4 border-b border-slate-800">
             <div>
-              <h2 className="font-display text-lg font-bold text-slate-100">
+              <h2 className="font-display text-base sm:text-lg font-bold text-slate-100">
                 {chestOpen ? 'Cofre de Almacenamiento y Mochila' : 'Mochila y Mesa de Crafteo'}
               </h2>
               <p className="text-xs text-slate-400">
                 {chestOpen
-                  ? 'Clic para mover entre mochila y cofre · Shift+Clic o clic derecho para transferencia rápida'
-                  : 'Clic en dos casillas para mover · Clic derecho sobre alimentos para consumir al instante'}
+                  ? 'Toca dos casillas para mover · Shift+Clic o clic derecho para transferencia rápida'
+                  : 'Toca dos casillas para mover · Toca Consumir para restaurar HP'}
               </p>
             </div>
             <button
@@ -581,48 +828,122 @@ export const HUD: React.FC<HUDProps> = ({ engine, hud }) => {
         </div>
       )}
 
-      {/* Hotbar inferior de 9 casillas */}
-      <div className="flex flex-col items-center gap-1.5">
-        <div className="text-xs font-semibold text-slate-100 bg-slate-900/80 border border-slate-700/70 px-3 py-1 rounded-md shadow">
-          {activeItemDef ? activeItemDef.name : 'Mano vacía'}
-        </div>
+      {/* Zona inferior: Controles Táctiles Multi-Touch (móvil) o Hotbar estándar (escritorio) */}
+      {touchEnabled && !hud.inventoryOpen ? (
+        <div className="flex items-end justify-between gap-2 pb-1">
+          {/* Pad Izquierdo: Movimiento horizontal con deslizamiento fluido entre botones */}
+          <div
+            ref={dpadRef}
+            onPointerDown={handleDpadPointerDown}
+            onPointerMove={handleDpadPointerMove}
+            onPointerUp={handleDpadPointerRelease}
+            onPointerCancel={handleDpadPointerRelease}
+            onLostPointerCapture={handleDpadPointerRelease}
+            onContextMenu={(e) => e.preventDefault()}
+            className="pointer-events-auto touch-control flex items-center gap-2 p-1.5 rounded-2xl bg-slate-950/45 border border-slate-700/60 backdrop-blur-sm"
+          >
+            <div
+              aria-label="Mover a la izquierda"
+              className={`w-16 h-16 sm:w-[72px] sm:h-[72px] rounded-xl border-2 flex items-center justify-center transition-colors ${
+                moveVisualDir === -1
+                  ? 'bg-amber-500/80 border-amber-300 text-slate-950 shadow-lg'
+                  : 'bg-slate-900/80 border-slate-600/80 text-slate-100'
+              }`}
+            >
+              <ArrowLeft className="w-7 h-7 pointer-events-none" />
+            </div>
 
-        <div className="pointer-events-auto flex items-center gap-1.5 p-1.5 rounded-xl bg-slate-900/90 border border-slate-700/80 shadow-xl backdrop-blur-sm">
-          {hud.inventory.slice(0, HOTBAR_SIZE).map((slot, idx) => {
-            const isSelected = hud.selectedSlot === idx;
-            const def = slot.itemId ? ITEM_DEFS[slot.itemId] : null;
-            return (
+            <div
+              aria-label="Mover a la derecha"
+              className={`w-16 h-16 sm:w-[72px] sm:h-[72px] rounded-xl border-2 flex items-center justify-center transition-colors ${
+                moveVisualDir === 1
+                  ? 'bg-amber-500/80 border-amber-300 text-slate-950 shadow-lg'
+                  : 'bg-slate-900/80 border-slate-600/80 text-slate-100'
+              }`}
+            >
+              <ArrowRight className="w-7 h-7 pointer-events-none" />
+            </div>
+          </div>
+
+          {/* Botones de Acción Derecha: Usar/Colocar, Atacar/Minar y Saltar */}
+          <div className="pointer-events-auto touch-control flex items-end gap-2">
+            <div className="flex flex-col items-end gap-2">
+              {/* Usar / Colocar */}
               <button
-                key={idx}
                 type="button"
-                onClick={(e) => handleInventorySlotClick(idx, e)}
-                title={def ? def.name : `Casilla ${idx + 1}`}
-                className={`relative w-12 h-12 rounded-lg border-2 flex items-center justify-center transition-transform cursor-pointer ${
-                  isSelected
-                    ? 'border-amber-400 bg-slate-800 -translate-y-0.5 shadow-md'
-                    : 'border-slate-700 bg-slate-900/80 hover:border-slate-500'
+                onPointerDown={handleSecondaryDown}
+                onPointerUp={handleSecondaryUp}
+                onPointerCancel={handleSecondaryUp}
+                onLostPointerCapture={handleSecondaryUp}
+                onContextMenu={(e) => e.preventDefault()}
+                aria-label={secondaryLabel}
+                className={`touch-control w-16 h-14 sm:w-[70px] sm:h-16 rounded-2xl border-2 flex flex-col items-center justify-center gap-0.5 backdrop-blur-sm transition-transform ${
+                  secondaryPressed
+                    ? 'bg-emerald-500/85 border-emerald-300 text-slate-950 scale-95'
+                    : 'bg-slate-900/80 border-emerald-500/60 text-emerald-300'
                 }`}
               >
-                <span className="absolute top-0.5 left-1.5 text-[10px] text-slate-400 font-mono-tabular">
-                  {idx + 1}
+                <Hand className="w-5 h-5 pointer-events-none" />
+                <span className="text-[10px] font-bold uppercase tracking-wide pointer-events-none">
+                  {secondaryLabel}
                 </span>
-                {slot.itemId && atlas && (
-                  <img
-                    src={atlas.itemDataUrls[slot.itemId]}
-                    alt={def?.name ?? slot.itemId}
-                    className="w-7 h-7 pixelated pointer-events-none"
-                  />
-                )}
-                {slot.count > 1 && (
-                  <span className="absolute bottom-0.5 right-1 text-[11px] font-bold text-white font-mono-tabular drop-shadow">
-                    {slot.count}
-                  </span>
-                )}
               </button>
-            );
-          })}
+
+              {/* Atacar / Minar (mantener para auto-swing o minería continua) */}
+              <button
+                type="button"
+                onPointerDown={handlePrimaryDown}
+                onPointerUp={handlePrimaryUp}
+                onPointerCancel={handlePrimaryUp}
+                onLostPointerCapture={handlePrimaryUp}
+                onContextMenu={(e) => e.preventDefault()}
+                aria-label={primaryLabel}
+                className={`touch-control w-20 h-[72px] sm:w-[88px] sm:h-20 rounded-2xl border-2 flex flex-col items-center justify-center gap-1 backdrop-blur-sm transition-transform shadow-lg ${
+                  primaryPressed
+                    ? isSwordEquipped
+                      ? 'bg-rose-500/90 border-rose-300 text-white scale-95'
+                      : 'bg-amber-500/90 border-amber-300 text-slate-950 scale-95'
+                    : isSwordEquipped
+                    ? 'bg-slate-900/85 border-rose-500/75 text-rose-300'
+                    : 'bg-slate-900/85 border-amber-500/75 text-amber-300'
+                }`}
+              >
+                {isSwordEquipped ? (
+                  <Swords className="w-6 h-6 pointer-events-none" />
+                ) : (
+                  <Pickaxe className="w-6 h-6 pointer-events-none" />
+                )}
+                <span className="text-[11px] font-bold uppercase tracking-wide pointer-events-none">
+                  {primaryLabel}
+                </span>
+              </button>
+            </div>
+
+            {/* Saltar (respuesta inmediata + salto variable al soltar) */}
+            <button
+              type="button"
+              onPointerDown={handleJumpDown}
+              onPointerUp={handleJumpUp}
+              onPointerCancel={handleJumpUp}
+              onLostPointerCapture={handleJumpUp}
+              onContextMenu={(e) => e.preventDefault()}
+              aria-label="Saltar"
+              className={`touch-control w-16 h-24 sm:w-[74px] sm:h-28 rounded-2xl border-2 flex flex-col items-center justify-center gap-1 backdrop-blur-sm transition-transform shadow-lg ${
+                jumpPressed
+                  ? 'bg-sky-500/90 border-sky-200 text-slate-950 scale-95'
+                  : 'bg-slate-900/85 border-sky-500/70 text-sky-300'
+              }`}
+            >
+              <ArrowUp className="w-7 h-7 pointer-events-none" />
+              <span className="text-[11px] font-bold uppercase tracking-wide pointer-events-none">
+                Saltar
+              </span>
+            </button>
+          </div>
         </div>
-      </div>
+      ) : (
+        !hud.inventoryOpen && renderHotbar(false)
+      )}
     </div>
   );
 };

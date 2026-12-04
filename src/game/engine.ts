@@ -105,19 +105,26 @@ export class GameEngine {
   public dayCount = 1;
   public lastSavedAt: number | null = null;
 
-  // Cámara
+  // Cámara y zoom
   public camX = 0;
   public camY = 0;
   public viewW = 1280;
   public viewH = 720;
+  public zoom = 1;
 
-  // Inputs
+  // Inputs (teclado/ratón + táctil multi-touch)
   private keys = new Set<string>();
   public mouseScreenX = 0;
   public mouseScreenY = 0;
   public mouseLeftDown = false;
   public mouseRightDown = false;
   private jumpHeld = false;
+  public touchControlsActive = false;
+  private touchMoveDir: -1 | 0 | 1 = 0;
+  private touchJumpHeld = false;
+  private touchPrimaryDown = false;
+  public touchAimActive = false;
+  private hasCustomTouchAim = false;
 
   // Minería actual y feel
   private miningTileX = -1;
@@ -511,6 +518,82 @@ export class GameEngine {
     this.mouseLeftDown = false;
     this.mouseRightDown = false;
     this.jumpHeld = false;
+    this.touchMoveDir = 0;
+    this.touchJumpHeld = false;
+    this.touchPrimaryDown = false;
+  }
+
+  public setTouchControlsActive(active: boolean) {
+    this.touchControlsActive = active;
+    if (!active) {
+      this.touchMoveDir = 0;
+      this.touchJumpHeld = false;
+      this.touchPrimaryDown = false;
+      this.touchAimActive = false;
+    }
+  }
+
+  public setTouchMove(dir: -1 | 0 | 1) {
+    this.touchMoveDir = dir;
+  }
+
+  public setTouchJump(down: boolean) {
+    if (down) {
+      if (!this.touchJumpHeld && this.player.onGround && !this.inventoryOpen) {
+        this.player.vy = -445;
+        this.player.onGround = false;
+        soundEngine.playJump();
+      }
+      this.touchJumpHeld = true;
+    } else {
+      this.touchJumpHeld = false;
+      if (this.player.vy < -170) {
+        this.player.vy *= 0.55;
+      }
+    }
+  }
+
+  public setTouchPrimaryAction(down: boolean) {
+    this.touchPrimaryDown = down;
+    if (down) {
+      this.triggerLeftAttackOrStartMining();
+    }
+  }
+
+  public triggerTouchSecondaryAction() {
+    this.handleRightClick();
+  }
+
+  public setTouchAimScreen(screenX: number, screenY: number) {
+    this.mouseScreenX = screenX;
+    this.mouseScreenY = Math.max(0, screenY - 22);
+    this.touchAimActive = true;
+    this.hasCustomTouchAim = true;
+    this.updateAimAngle();
+  }
+
+  public setMouseScreen(screenX: number, screenY: number) {
+    this.mouseScreenX = screenX;
+    this.mouseScreenY = screenY;
+    this.touchAimActive = false;
+    this.hasCustomTouchAim = true;
+  }
+
+  public cycleZoom() {
+    const levels = [1, 1.25, 1.5];
+    const idx = levels.indexOf(this.zoom);
+    this.zoom = levels[(idx + 1) % levels.length];
+    this.recenterCamera();
+    this.emitHudSnapshot();
+  }
+
+  public recenterCamera() {
+    const targetCamX = this.player.x + this.player.width / 2 - this.viewW / 2;
+    const targetCamY = this.player.y + this.player.height / 2 - this.viewH / 2;
+    const maxCamX = Math.max(0, WORLD_WIDTH * TILE_SIZE - this.viewW);
+    const maxCamY = Math.max(0, WORLD_HEIGHT * TILE_SIZE - this.viewH);
+    this.camX = Math.max(0, Math.min(maxCamX, targetCamX));
+    this.camY = Math.max(0, Math.min(maxCamY, targetCamY));
   }
 
   public selectHotbarSlot(index: number) {
@@ -530,6 +613,9 @@ export class GameEngine {
     if (this.inventoryOpen) {
       this.mouseLeftDown = false;
       this.mouseRightDown = false;
+      this.touchPrimaryDown = false;
+      this.touchMoveDir = 0;
+      this.touchJumpHeld = false;
     } else {
       this.activeChestKey = null;
     }
@@ -997,9 +1083,8 @@ export class GameEngine {
 
     const activeSlot = this.inventory[this.selectedSlot];
     const itemDef = activeSlot.itemId ? ITEM_DEFS[activeSlot.itemId] : null;
-    if (!itemDef) return;
 
-    if (this.shouldPrioritizeCombat(itemDef)) {
+    if (itemDef && this.shouldPrioritizeCombat(itemDef)) {
       if (this.attackCooldown > 0) {
         // Ventana de input buffering de 120ms para combate
         this.attackBufferTimer = 0.12;
@@ -1015,9 +1100,21 @@ export class GameEngine {
     }
   }
 
+  private getWorldPointer(): { wx: number; wy: number } {
+    if (this.touchControlsActive && !this.hasCustomTouchAim) {
+      return {
+        wx: this.player.x + this.player.width / 2 + this.player.facing * 44,
+        wy: this.player.y + this.player.height / 2 + 4,
+      };
+    }
+    return {
+      wx: this.camX + this.mouseScreenX / this.zoom,
+      wy: this.camY + this.mouseScreenY / this.zoom,
+    };
+  }
+
   private updateAimAngle() {
-    const worldMouseX = this.camX + this.mouseScreenX;
-    const worldMouseY = this.camY + this.mouseScreenY;
+    const { wx: worldMouseX, wy: worldMouseY } = this.getWorldPointer();
     const pcx = this.player.x + this.player.width / 2;
     const pcy = this.player.y + this.player.height / 2;
     this.player.aimAngle = Math.atan2(worldMouseY - pcy, worldMouseX - pcx);
@@ -1074,8 +1171,7 @@ export class GameEngine {
     // Si es herramienta, priorizar combate si hay un enemigo o animal en rango cerca del cursor o dentro del arco
     const pcx = this.player.x + this.player.width / 2;
     const pcy = this.player.y + this.player.height / 2;
-    const worldMouseX = this.camX + this.mouseScreenX;
-    const worldMouseY = this.camY + this.mouseScreenY;
+    const { wx: worldMouseX, wy: worldMouseY } = this.getWorldPointer();
     const rangePx = itemDef.attackRange ?? 62;
     const arcRad = (165 * Math.PI) / 180;
 
@@ -1321,8 +1417,7 @@ export class GameEngine {
   }
 
   private getTargetTile(): { tx: number; ty: number; inReach: boolean } {
-    const wx = this.camX + this.mouseScreenX;
-    const wy = this.camY + this.mouseScreenY;
+    const { wx, wy } = this.getWorldPointer();
     const tx = Math.floor(wx / TILE_SIZE);
     const ty = Math.floor(wy / TILE_SIZE);
 
@@ -1338,8 +1433,7 @@ export class GameEngine {
 
   // Smart Cursor: selecciona automáticamente el recurso más útil dentro de un radio de 16px del puntero
   private getSmartMiningTarget(): { tx: number; ty: number; inReach: boolean; snapped: boolean } {
-    const wx = this.camX + this.mouseScreenX;
-    const wy = this.camY + this.mouseScreenY;
+    const { wx, wy } = this.getWorldPointer();
     const exactTx = Math.floor(wx / TILE_SIZE);
     const exactTy = Math.floor(wy / TILE_SIZE);
 
@@ -1573,10 +1667,10 @@ export class GameEngine {
       this.player.hp = Math.min(this.player.maxHp, this.player.hp + 2);
     }
 
-    // Movimiento horizontal del jugador
+    // Movimiento horizontal del jugador (teclado + pad táctil multi-touch)
     if (!this.inventoryOpen) {
-      const moveLeft = this.keys.has('KeyA') || this.keys.has('ArrowLeft');
-      const moveRight = this.keys.has('KeyD') || this.keys.has('ArrowRight');
+      const moveLeft = this.keys.has('KeyA') || this.keys.has('ArrowLeft') || this.touchMoveDir === -1;
+      const moveRight = this.keys.has('KeyD') || this.keys.has('ArrowRight') || this.touchMoveDir === 1;
       const dir = (moveRight ? 1 : 0) - (moveLeft ? 1 : 0);
 
       const targetSpeed = dir * 215;
@@ -1594,7 +1688,10 @@ export class GameEngine {
         this.player.walkCycle = 0;
       }
 
-      if ((this.keys.has('Space') || this.keys.has('KeyW') || this.keys.has('ArrowUp')) && this.player.onGround) {
+      if (
+        (this.keys.has('Space') || this.keys.has('KeyW') || this.keys.has('ArrowUp') || this.touchJumpHeld) &&
+        this.player.onGround
+      ) {
         this.player.vy = -445;
         this.player.onGround = false;
         soundEngine.playJump();
@@ -1661,10 +1758,11 @@ export class GameEngine {
     const activeSlot = this.inventory[this.selectedSlot];
     const itemDef = activeSlot.itemId ? ITEM_DEFS[activeSlot.itemId] : null;
 
-    // Ejecutar ataque por Auto-Swing (clic mantenido) o por Input Buffering (120ms)
+    // Ejecutar ataque por Auto-Swing (clic/botón táctil mantenido) o por Input Buffering (120ms)
+    const primaryHeld = this.mouseLeftDown || this.touchPrimaryDown;
     const wantsCombatSwing =
       itemDef !== null &&
-      (this.mouseLeftDown || this.attackBufferTimer > 0) &&
+      (primaryHeld || this.attackBufferTimer > 0) &&
       this.shouldPrioritizeCombat(itemDef);
 
     if (wantsCombatSwing && itemDef) {
@@ -1675,7 +1773,7 @@ export class GameEngine {
       return;
     }
 
-    const wantsMine = this.mouseLeftDown || this.miningBufferTimer > 0;
+    const wantsMine = primaryHeld || this.miningBufferTimer > 0;
     if (!wantsMine) {
       this.miningProgress = 0;
       this.miningTileX = -1;
@@ -2626,21 +2724,22 @@ export class GameEngine {
       foodCooldown: this.foodCooldown,
       enemiesCount: this.enemies.length,
       lastSavedAt: this.lastSavedAt,
+      zoom: this.zoom,
     });
   }
 
   public render(ctx: CanvasRenderingContext2D, width: number, height: number, nowSec: number) {
-    this.viewW = width;
-    this.viewH = height;
+    this.viewW = width / this.zoom;
+    this.viewH = height / this.zoom;
     ctx.imageSmoothingEnabled = false;
 
     // 1. Cielo dinámico según hora del día
     this.renderSky(ctx, width, height);
 
     const startTx = Math.max(0, Math.floor(this.camX / TILE_SIZE) - 1);
-    const endTx = Math.min(WORLD_WIDTH - 1, Math.ceil((this.camX + width) / TILE_SIZE) + 1);
+    const endTx = Math.min(WORLD_WIDTH - 1, Math.ceil((this.camX + this.viewW) / TILE_SIZE) + 1);
     const startTy = Math.max(0, Math.floor(this.camY / TILE_SIZE) - 1);
-    const endTy = Math.min(WORLD_HEIGHT - 1, Math.ceil((this.camY + height) / TILE_SIZE) + 1);
+    const endTy = Math.min(WORLD_HEIGHT - 1, Math.ceil((this.camY + this.viewH) / TILE_SIZE) + 1);
 
     const shakeMag =
       this.cameraShakeTimer > 0
@@ -2650,6 +2749,7 @@ export class GameEngine {
     const shakeY = shakeMag > 0 ? (Math.random() * 2 - 1) * shakeMag : 0;
 
     ctx.save();
+    ctx.scale(this.zoom, this.zoom);
     ctx.translate(-Math.round(this.camX + shakeX), -Math.round(this.camY + shakeY));
 
     // 2. Paredes de fondo + Bloques + Iluminación por tile
@@ -2715,7 +2815,7 @@ export class GameEngine {
       );
     }
 
-    // 4. Cursor inteligente de tile objetivo (con snap visual si está asistiendo)
+    // 4. Cursor inteligente de tile objetivo (con snap visual si está asistiendo) + Retícula de apuntado táctil
     if (!this.inventoryOpen) {
       const activeSlot = this.inventory[this.selectedSlot];
       const activeDef = activeSlot.itemId ? ITEM_DEFS[activeSlot.itemId] : null;
@@ -2735,6 +2835,34 @@ export class GameEngine {
           : 'rgba(148, 163, 184, 0.35)';
         ctx.lineWidth = inReach ? 2 : 1;
         ctx.strokeRect(rx + 1, ry + 1, TILE_SIZE - 2, TILE_SIZE - 2);
+      }
+
+      // Retícula de apuntado táctil clara para móvil
+      if (this.touchControlsActive) {
+        const { wx, wy } = this.getWorldPointer();
+        const pcx = this.player.x + this.player.width / 2;
+        const pcy = this.player.y + this.player.height / 2;
+        ctx.save();
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.4)';
+        ctx.lineWidth = 1;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(pcx, pcy);
+        ctx.lineTo(wx, wy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.strokeStyle = inReach ? 'rgba(56, 189, 248, 0.95)' : 'rgba(248, 113, 113, 0.85)';
+        ctx.lineWidth = 1.75;
+        ctx.beginPath();
+        ctx.arc(wx, wy, 10, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.fillStyle = inReach ? '#38bdf8' : '#f87171';
+        ctx.beginPath();
+        ctx.arc(wx, wy, 2.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
       }
     }
 
