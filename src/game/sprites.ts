@@ -1,0 +1,1072 @@
+import { AnimalKind, ItemId, SlimeVariant, TILE_SIZE, TileId, WallId } from './types';
+
+function createOffscreenCanvas(w: number, h: number): HTMLCanvasElement {
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  return c;
+}
+
+function hash2D(x: number, y: number, seed = 1337): number {
+  let n = Math.imul(x, 374761393) + Math.imul(y, 668265263) + Math.imul(seed, 1442695041);
+  n = (n ^ (n >>> 13)) * 1274126177;
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+}
+
+function drawMatrix(
+  ctx: CanvasRenderingContext2D,
+  matrix: string[],
+  palette: Record<string, string>,
+  scale = 1,
+  offsetX = 0,
+  offsetY = 0
+) {
+  for (let y = 0; y < matrix.length; y++) {
+    const row = matrix[y];
+    for (let x = 0; x < row.length; x++) {
+      const ch = row[x];
+      if (ch === '.' || !palette[ch]) continue;
+      ctx.fillStyle = palette[ch];
+      ctx.fillRect(offsetX + x * scale, offsetY + y * scale, scale, scale);
+    }
+  }
+}
+
+export interface SpriteAtlas {
+  tiles: Record<TileId, HTMLCanvasElement>;
+  walls: Record<WallId, HTMLCanvasElement>;
+  items: Record<ItemId, HTMLCanvasElement>;
+  itemDataUrls: Record<ItemId, string>;
+  slimes: Record<SlimeVariant, HTMLCanvasElement>;
+  zombies: {
+    normal: HTMLCanvasElement;
+    explosive: HTMLCanvasElement;
+  };
+  animals: Record<AnimalKind, HTMLCanvasElement>;
+  playerIdle: HTMLCanvasElement;
+  playerWalkA: HTMLCanvasElement;
+  playerWalkB: HTMLCanvasElement;
+  playerJump: HTMLCanvasElement;
+  crackStages: HTMLCanvasElement[];
+}
+
+let cachedAtlas: SpriteAtlas | null = null;
+
+function generateTileSprite(tileId: TileId): HTMLCanvasElement {
+  const size = TILE_SIZE; // 24x24
+  const px = 2; // 12x12 pixel grid scaled 2x for crisp retro look
+  const grid = size / px; // 12
+  const canvas = createOffscreenCanvas(size, size);
+  const ctx = canvas.getContext('2d')!;
+
+  if (tileId === TileId.AIR) return canvas;
+
+  if (tileId === TileId.DIRT || tileId === TileId.GRASS) {
+    const dirtPalette = ['#6d4528', '#5c3920', '#7a4f2f', '#4e2f19'];
+    for (let y = 0; y < grid; y++) {
+      for (let x = 0; x < grid; x++) {
+        const r = hash2D(x, y, 101);
+        ctx.fillStyle = dirtPalette[Math.floor(r * dirtPalette.length)];
+        ctx.fillRect(x * px, y * px, px, px);
+      }
+    }
+    // Guijarros pequeños
+    ctx.fillStyle = '#432714';
+    ctx.fillRect(3 * px, 6 * px, px, px);
+    ctx.fillRect(8 * px, 9 * px, px * 2, px);
+
+    if (tileId === TileId.GRASS) {
+      for (let x = 0; x < grid; x++) {
+        const depth = hash2D(x, 0, 55) > 0.45 ? 3 : 2;
+        for (let y = 0; y < depth; y++) {
+          ctx.fillStyle = y === 0 ? '#52b748' : y === 1 ? '#3b9635' : '#2c7729';
+          ctx.fillRect(x * px, y * px, px, px);
+        }
+        // Brizna superior iluminada
+        if (hash2D(x, 1, 77) > 0.6) {
+          ctx.fillStyle = '#73d45c';
+          ctx.fillRect(x * px, 0, px, px);
+        }
+      }
+    }
+    return canvas;
+  }
+
+  if (
+    tileId === TileId.STONE ||
+    tileId === TileId.COAL_ORE ||
+    tileId === TileId.IRON_ORE ||
+    tileId === TileId.GOLD_ORE
+  ) {
+    const stoneColors = ['#69717d', '#5c6470', '#78818e', '#4f5661'];
+    for (let y = 0; y < grid; y++) {
+      for (let x = 0; x < grid; x++) {
+        const r = hash2D(x, y, 202);
+        ctx.fillStyle = stoneColors[Math.floor(r * stoneColors.length)];
+        ctx.fillRect(x * px, y * px, px, px);
+      }
+    }
+    // Grietas sutiles
+    ctx.fillStyle = '#434954';
+    ctx.fillRect(2 * px, 3 * px, 3 * px, px);
+    ctx.fillRect(7 * px, 8 * px, 3 * px, px);
+    ctx.fillStyle = '#8b95a3';
+    ctx.fillRect(2 * px, 2 * px, 2 * px, px);
+
+    if (tileId !== TileId.STONE) {
+      const oreMain =
+        tileId === TileId.COAL_ORE
+          ? '#1e2229'
+          : tileId === TileId.IRON_ORE
+          ? '#d68f5e'
+          : '#f5c542';
+      const oreHighlight =
+        tileId === TileId.COAL_ORE
+          ? '#3b424f'
+          : tileId === TileId.IRON_ORE
+          ? '#f0b889'
+          : '#fff099';
+      const spots = [
+        [2, 2],
+        [3, 2],
+        [2, 3],
+        [7, 4],
+        [8, 4],
+        [8, 5],
+        [4, 8],
+        [5, 8],
+        [5, 9],
+        [9, 9],
+      ];
+      for (const [sx, sy] of spots) {
+        ctx.fillStyle = oreMain;
+        ctx.fillRect(sx * px, sy * px, px, px);
+      }
+      ctx.fillStyle = oreHighlight;
+      ctx.fillRect(2 * px, 2 * px, px, px);
+      ctx.fillRect(7 * px, 4 * px, px, px);
+      ctx.fillRect(4 * px, 8 * px, px, px);
+    }
+    return canvas;
+  }
+
+  if (tileId === TileId.COBBLE) {
+    ctx.fillStyle = '#474d57';
+    ctx.fillRect(0, 0, size, size);
+    const stones = [
+      [1, 1, 5, 4, '#707885'],
+      [7, 1, 4, 5, '#626a75'],
+      [1, 6, 4, 5, '#5e6570'],
+      [6, 7, 5, 4, '#757d8a'],
+    ] as const;
+    for (const [x, y, w, h, col] of stones) {
+      ctx.fillStyle = col;
+      ctx.fillRect(x * px, y * px, w * px, h * px);
+      ctx.fillStyle = '#8b94a3';
+      ctx.fillRect(x * px, y * px, w * px, px);
+    }
+    return canvas;
+  }
+
+  if (tileId === TileId.WOOD_LOG) {
+    for (let y = 0; y < grid; y++) {
+      for (let x = 1; x < grid - 1; x++) {
+        const edge = x === 1 || x === grid - 2;
+        const stripe = x === 4 || x === 7;
+        ctx.fillStyle = edge ? '#4a2c16' : stripe ? '#5c381c' : '#734826';
+        ctx.fillRect(x * px, y * px, px, px);
+      }
+    }
+    ctx.fillStyle = '#8a5931';
+    ctx.fillRect(5 * px, 2 * px, px, 5 * px);
+    ctx.fillRect(8 * px, 6 * px, px, 4 * px);
+    return canvas;
+  }
+
+  if (tileId === TileId.LEAVES) {
+    const leafColors = ['#2d7a31', '#38943c', '#236326', '#4ab04e'];
+    for (let y = 0; y < grid; y++) {
+      for (let x = 0; x < grid; x++) {
+        const corner =
+          (x === 0 || x === grid - 1) && (y === 0 || y === grid - 1);
+        if (corner && hash2D(x, y, 404) > 0.3) continue;
+        if (hash2D(x, y, 405) < 0.14) continue;
+        const idx = Math.floor(hash2D(x, y, 406) * leafColors.length);
+        ctx.fillStyle = leafColors[idx];
+        ctx.fillRect(x * px, y * px, px, px);
+      }
+    }
+    return canvas;
+  }
+
+  if (tileId === TileId.PLANKS) {
+    ctx.fillStyle = '#9c6838';
+    ctx.fillRect(0, 0, size, size);
+    for (let y = 0; y < grid; y += 3) {
+      ctx.fillStyle = '#6b4421';
+      ctx.fillRect(0, (y + 2) * px, size, px);
+      ctx.fillStyle = '#b57b45';
+      ctx.fillRect(0, y * px, size, px);
+    }
+    ctx.fillStyle = '#6b4421';
+    ctx.fillRect(5 * px, 0, px, 3 * px);
+    ctx.fillRect(9 * px, 3 * px, px, 3 * px);
+    ctx.fillRect(3 * px, 6 * px, px, 3 * px);
+    ctx.fillRect(8 * px, 9 * px, px, 3 * px);
+    return canvas;
+  }
+
+  if (tileId === TileId.TORCH) {
+    // Palo de madera vertical centrado + llama brillante
+    ctx.fillStyle = '#6e4523';
+    ctx.fillRect(10, 10, 4, 14);
+    ctx.fillStyle = '#8f5d32';
+    ctx.fillRect(10, 10, 2, 14);
+    // Carbón / punta
+    ctx.fillStyle = '#2d241f';
+    ctx.fillRect(9, 8, 6, 3);
+    // Llama exterior naranja
+    ctx.fillStyle = '#ff7b00';
+    ctx.fillRect(8, 3, 8, 6);
+    ctx.fillRect(10, 1, 4, 2);
+    // Centro amarillo brillante
+    ctx.fillStyle = '#ffd93d';
+    ctx.fillRect(10, 4, 4, 4);
+    ctx.fillStyle = '#fff9c4';
+    ctx.fillRect(11, 5, 2, 2);
+    return canvas;
+  }
+
+  if (tileId === TileId.WORKBENCH) {
+    // Mesa de trabajo pixel art
+    // Tablero superior
+    ctx.fillStyle = '#b87b44';
+    ctx.fillRect(1, 8, 22, 4);
+    ctx.fillStyle = '#d49557';
+    ctx.fillRect(1, 8, 22, 2);
+    // Travesaño
+    ctx.fillStyle = '#754922';
+    ctx.fillRect(2, 12, 20, 3);
+    // Patas
+    ctx.fillStyle = '#5e3919';
+    ctx.fillRect(3, 15, 4, 9);
+    ctx.fillRect(17, 15, 4, 9);
+    // Herramienta pequeña dibujada encima
+    ctx.fillStyle = '#9ca3af';
+    ctx.fillRect(6, 6, 5, 2);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillRect(15, 5, 3, 3);
+    return canvas;
+  }
+
+  if (tileId === TileId.BEDROCK) {
+    const cols = ['#1a1c23', '#272a34', '#111318', '#323642'];
+    for (let y = 0; y < grid; y++) {
+      for (let x = 0; x < grid; x++) {
+        ctx.fillStyle = cols[Math.floor(hash2D(x, y, 999) * cols.length)];
+        ctx.fillRect(x * px, y * px, px, px);
+      }
+    }
+    return canvas;
+  }
+
+  if (tileId === TileId.SAPLING) {
+    drawMatrix(
+      ctx,
+      [
+        '....GGGG....',
+        '...GGHHGG...',
+        '..GGHGGGGG..',
+        '...GGGGGG...',
+        '.....SS.....',
+        '.....SS.....',
+        '.....SS.....',
+        '....SSSS....',
+      ],
+      { G: '#22c55e', H: '#86efac', S: '#7c4b23' },
+      2,
+      0,
+      8
+    );
+    return canvas;
+  }
+
+  if (tileId === TileId.CHEST) {
+    drawMatrix(
+      ctx,
+      [
+        '..BBBBBBBB..',
+        '.BMMMMMMMMB.',
+        '.BMMMMMMMMB.',
+        '.BBBBLLBBBB.',
+        '.BDDDKKDDDB.',
+        '.BDDDDDDDDB.',
+        '.BDDDDDDDDB.',
+        '.BBBBBBBBBB.',
+      ],
+      { B: '#4a2c14', M: '#a96b34', D: '#875224', L: '#fbbf24', K: '#d97706' },
+      2,
+      0,
+      8
+    );
+    return canvas;
+  }
+
+  if (tileId === TileId.BED) {
+    drawMatrix(
+      ctx,
+      [
+        '.WW.........',
+        '.WWWWBBBBBB.',
+        '.PPPPBBBBBB.',
+        '.SSSSSSSSSS.',
+        '.W........W.',
+        '.W........W.',
+      ],
+      { W: '#f8fafc', P: '#cbd5e1', B: '#dc2626', S: '#784621' },
+      2,
+      0,
+      12
+    );
+    return canvas;
+  }
+
+  if (tileId === TileId.FURNACE) {
+    drawMatrix(
+      ctx,
+      [
+        '..SSSSSSSS..',
+        '.SSDDDDDDSS.',
+        '.SDDDDDDDDS.',
+        '.SDDFFFFDDS.',
+        '.SDFFYYFFDS.',
+        '.SDFFOOFFDS.',
+        '.SDDDDDDDDS.',
+        '.SSSSSSSSSS.',
+      ],
+      { S: '#64748b', D: '#475569', F: '#ea580c', Y: '#fde047', O: '#f97316' },
+      2,
+      0,
+      8
+    );
+    return canvas;
+  }
+
+  return canvas;
+}
+
+function generateWallSprite(wallId: WallId): HTMLCanvasElement {
+  const size = TILE_SIZE;
+  const px = 2;
+  const grid = size / px;
+  const canvas = createOffscreenCanvas(size, size);
+  const ctx = canvas.getContext('2d')!;
+  if (wallId === WallId.NONE) return canvas;
+
+  const palette =
+    wallId === WallId.DIRT
+      ? ['#362213', '#2e1c10', '#3d2716']
+      : wallId === WallId.STONE
+      ? ['#2d323b', '#262a33', '#353b45']
+      : ['#4a3019', '#3d2714', '#54371e'];
+
+  for (let y = 0; y < grid; y++) {
+    for (let x = 0; x < grid; x++) {
+      ctx.fillStyle = palette[Math.floor(hash2D(x, y, wallId * 91) * palette.length)];
+      ctx.fillRect(x * px, y * px, px, px);
+    }
+  }
+  return canvas;
+}
+
+function generateItemSprite(itemId: ItemId, tiles: Record<TileId, HTMLCanvasElement>): HTMLCanvasElement {
+  const size = 24;
+  const canvas = createOffscreenCanvas(size, size);
+  const ctx = canvas.getContext('2d')!;
+  ctx.imageSmoothingEnabled = false;
+
+  const tileMap: Partial<Record<ItemId, TileId>> = {
+    dirt: TileId.DIRT,
+    stone: TileId.STONE,
+    cobble: TileId.COBBLE,
+    wood: TileId.WOOD_LOG,
+    planks: TileId.PLANKS,
+    torch: TileId.TORCH,
+    workbench: TileId.WORKBENCH,
+    sapling: TileId.SAPLING,
+    chest: TileId.CHEST,
+    bed: TileId.BED,
+    furnace: TileId.FURNACE,
+  };
+
+  const mappedTile = tileMap[itemId];
+  if (mappedTile !== undefined) {
+    if (
+      mappedTile === TileId.TORCH ||
+      mappedTile === TileId.WORKBENCH ||
+      mappedTile === TileId.SAPLING ||
+      mappedTile === TileId.CHEST ||
+      mappedTile === TileId.BED ||
+      mappedTile === TileId.FURNACE
+    ) {
+      ctx.drawImage(tiles[mappedTile], 0, 0);
+    } else {
+      ctx.drawImage(tiles[mappedTile], 3, 3, 18, 18);
+      ctx.strokeStyle = 'rgba(0,0,0,0.35)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(3.5, 3.5, 17, 17);
+    }
+    return canvas;
+  }
+
+  // Matrices 12x12 escaladas x2 para ítems y herramientas
+  const scale = 2;
+  if (itemId === 'wood_pickaxe' || itemId === 'stone_pickaxe' || itemId === 'iron_pickaxe') {
+    const head =
+      itemId === 'wood_pickaxe'
+        ? '#b87d44'
+        : itemId === 'stone_pickaxe'
+        ? '#94a3b8'
+        : '#e2e8f0';
+    const edge =
+      itemId === 'wood_pickaxe'
+        ? '#855326'
+        : itemId === 'stone_pickaxe'
+        ? '#64748b'
+        : '#94a3b8';
+    drawMatrix(
+      ctx,
+      [
+        '....HHHHH...',
+        '...HHEEEHH..',
+        '..HH..S..HH.',
+        '.....S.H..H.',
+        '....S.......',
+        '...S........',
+        '..S.........',
+        '.S..........',
+        'S...........',
+      ],
+      { H: head, E: edge, S: '#7c4b23' },
+      scale,
+      0,
+      2
+    );
+    return canvas;
+  }
+
+  if (itemId === 'wood_axe' || itemId === 'stone_axe') {
+    const head = itemId === 'wood_axe' ? '#b87d44' : '#94a3b8';
+    const edge = itemId === 'wood_axe' ? '#855326' : '#cbd5e1';
+    drawMatrix(
+      ctx,
+      [
+        '.....HHH....',
+        '....HEEEH...',
+        '....HEESH...',
+        '.....HHS....',
+        '.....S......',
+        '....S.......',
+        '...S........',
+        '..S.........',
+        '.S..........',
+      ],
+      { H: head, E: edge, S: '#7c4b23' },
+      scale,
+      0,
+      2
+    );
+    return canvas;
+  }
+
+  if (
+    itemId === 'wood_sword' ||
+    itemId === 'stone_sword' ||
+    itemId === 'iron_sword' ||
+    itemId === 'gold_sword'
+  ) {
+    const blade =
+      itemId === 'wood_sword'
+        ? '#b87d44'
+        : itemId === 'stone_sword'
+        ? '#94a3b8'
+        : itemId === 'iron_sword'
+        ? '#e2e8f0'
+        : '#fbbf24';
+    const shine =
+      itemId === 'wood_sword'
+        ? '#d99e62'
+        : itemId === 'stone_sword'
+        ? '#cbd5e1'
+        : itemId === 'iron_sword'
+        ? '#ffffff'
+        : '#fef08a';
+    drawMatrix(
+      ctx,
+      [
+        '.........BB.',
+        '........BSB.',
+        '.......BSB..',
+        '......BSB...',
+        '.....BSB....',
+        '..G.BSB.....',
+        '...GGS......',
+        '..HGG.......',
+        '.H..........',
+      ],
+      { B: blade, S: shine, G: '#64748b', H: '#6b3e1b' },
+      scale,
+      0,
+      2
+    );
+    return canvas;
+  }
+
+  if (itemId === 'coal' || itemId === 'iron_ore' || itemId === 'gold_ore') {
+    const main =
+      itemId === 'coal' ? '#1e222a' : itemId === 'iron_ore' ? '#d48a59' : '#f5c038';
+    const hi =
+      itemId === 'coal' ? '#444c5c' : itemId === 'iron_ore' ? '#f2ba91' : '#fff3a1';
+    const dark =
+      itemId === 'coal' ? '#0f1116' : itemId === 'iron_ore' ? '#8c512c' : '#b88214';
+    drawMatrix(
+      ctx,
+      [
+        '...MMMM...',
+        '..MHHMMM..',
+        '.MHMMMMDM.',
+        '.MMMMMDDM.',
+        '..MMMMDM..',
+        '...DDDD...',
+      ],
+      { M: main, H: hi, D: dark },
+      scale,
+      2,
+      5
+    );
+    return canvas;
+  }
+
+  if (itemId === 'gel') {
+    drawMatrix(
+      ctx,
+      [
+        '...GGGG...',
+        '..GHHGGG..',
+        '.GHGGGGGG.',
+        '.GGGGGGGG.',
+        '.GDDDDDDG.',
+        '..DDDDDD..',
+      ],
+      { G: '#38bdf8', H: '#bae6fd', D: '#0284c7' },
+      scale,
+      2,
+      6
+    );
+    return canvas;
+  }
+
+  if (itemId === 'apple') {
+    drawMatrix(
+      ctx,
+      [
+        '....LL....',
+        '....S.....',
+        '..RRRRRR..',
+        '.RHRRRRRR.',
+        '.RRRRRRRR.',
+        '.RRRRDRRR.',
+        '..RRDDRR..',
+        '...RRRR...',
+      ],
+      { L: '#4ade80', S: '#7c4b23', R: '#ef4444', H: '#fca5a5', D: '#b91c1c' },
+      scale,
+      2,
+      3
+    );
+    return canvas;
+  }
+
+  if (itemId === 'fiber') {
+    drawMatrix(
+      ctx,
+      [
+        '..LL..LL..',
+        '...LL.L...',
+        '..GLLLLG..',
+        '.GGDDDDGG.',
+        '..GDDDDG..',
+        '...GGGG...',
+      ],
+      { L: '#86efac', G: '#22c55e', D: '#15803d' },
+      scale,
+      2,
+      5
+    );
+    return canvas;
+  }
+
+  if (itemId === 'healing_potion') {
+    drawMatrix(
+      ctx,
+      [
+        '...CCCC...',
+        '....GG....',
+        '...GGGG...',
+        '..GLLLLG..',
+        '.GLHLLLLG.',
+        '.GLLLLLLG.',
+        '.GDDDDDDG.',
+        '..GGGGGG..',
+      ],
+      { C: '#a16207', G: '#cbd5e1', L: '#ef4444', H: '#fecaca', D: '#b91c1c' },
+      scale,
+      2,
+      4
+    );
+    return canvas;
+  }
+
+  if (itemId === 'berries') {
+    drawMatrix(
+      ctx,
+      [
+        '...LLLL...',
+        '..PPRRPP..',
+        '.PRRRRRPP.',
+        '..PPRRPP..',
+        '...PPPP...',
+      ],
+      { L: '#4ade80', P: '#9333ea', R: '#c084fc' },
+      scale,
+      2,
+      6
+    );
+    return canvas;
+  }
+
+  if (itemId === 'raw_meat' || itemId === 'cooked_meat') {
+    const meat = itemId === 'raw_meat' ? '#f87171' : '#9a3412';
+    const shade = itemId === 'raw_meat' ? '#dc2626' : '#7c2d12';
+    const hi = itemId === 'raw_meat' ? '#fecaca' : '#fdba74';
+    drawMatrix(
+      ctx,
+      [
+        '..MMMMMM..',
+        '.MHHMMMMM.',
+        '.MMMMMMBM.',
+        '.MMMMBBBM.',
+        '..SSSDDD..',
+      ],
+      { M: meat, S: shade, D: shade, H: hi, B: '#f8fafc' },
+      scale,
+      2,
+      6
+    );
+    return canvas;
+  }
+
+  if (itemId === 'bread') {
+    drawMatrix(
+      ctx,
+      [
+        '..CCCCCC..',
+        '.CHHCCHHC.',
+        '.CCCCCCCC.',
+        '.DDDDDDDD.',
+      ],
+      { C: '#d97706', H: '#fde68a', D: '#92400e' },
+      scale,
+      2,
+      7
+    );
+    return canvas;
+  }
+
+  if (itemId === 'leather') {
+    drawMatrix(
+      ctx,
+      [
+        '.MM....MM.',
+        '.MMMMMMMM.',
+        '..MMMMMM..',
+        '..DDDDDD..',
+        '.DD....DD.',
+      ],
+      { M: '#a16207', D: '#713f12' },
+      scale,
+      2,
+      6
+    );
+    return canvas;
+  }
+
+  if (itemId === 'feather') {
+    drawMatrix(
+      ctx,
+      [
+        '......WWW.',
+        '.....WWWS.',
+        '....WWWS..',
+        '...WWWS...',
+        '..WWWS....',
+        '.SS.......',
+      ],
+      { W: '#f8fafc', S: '#94a3b8' },
+      scale,
+      2,
+      5
+    );
+    return canvas;
+  }
+
+  return canvas;
+}
+
+function generateSlimeSprite(variant: SlimeVariant): HTMLCanvasElement {
+  const canvas = createOffscreenCanvas(24, 18);
+  const ctx = canvas.getContext('2d')!;
+  const colors =
+    variant === 'green'
+      ? { M: '#22c55e', H: '#86efac', D: '#15803d', E: '#0f172a' }
+      : variant === 'blue'
+      ? { M: '#3b82f6', H: '#93c5fd', D: '#1d4ed8', E: '#0f172a' }
+      : { M: '#a855f7', H: '#d8b4fe', D: '#6b21a8', E: '#fef08a' };
+
+  drawMatrix(
+    ctx,
+    [
+      '....MMMM....',
+      '..MMHHHHMM..',
+      '.MMHHMMMMMM.',
+      '.MMEMMMMEMM.',
+      'MMMMMMMMMMMM',
+      'MMDDDDDDDDMM',
+      '.DDDDDDDDDD.',
+    ],
+    colors,
+    2,
+    0,
+    2
+  );
+  return canvas;
+}
+
+function generateZombieSprite(explosive: boolean): HTMLCanvasElement {
+  const canvas = createOffscreenCanvas(20, 36);
+  const ctx = canvas.getContext('2d')!;
+  const palette = explosive
+    ? {
+        S: '#65a30d', // Piel verde ácido
+        E: '#ef4444', // Ojos rojos brillantes
+        T: '#991b1b', // Torso carmesí peligro
+        C: '#fbbf24', // Núcleo explosivo brillante
+        P: '#334155',
+        F: '#1e293b',
+      }
+    : {
+        S: '#6b8e5a', // Piel zombie
+        E: '#0f172a',
+        T: '#0f766e', // Camisa raída
+        C: '#115e59',
+        P: '#334155',
+        F: '#1e293b',
+      };
+
+  drawMatrix(
+    ctx,
+    [
+      '..SSSSSS..',
+      '.SSSSSSSS.',
+      '.SSSSESSS.',
+      '.SSSSSSSS.',
+      '..TTTTTT..',
+      '.TTTCCCTT.',
+      '.SSCCCCTT.',
+      '.SSSTTTTT.',
+      '..PPPPPP..',
+      '..PP..PP..',
+      '..PP..PP..',
+      '..FF..FF..',
+    ],
+    palette,
+    2,
+    0,
+    6
+  );
+  return canvas;
+}
+
+function generateAnimalSprite(kind: AnimalKind): HTMLCanvasElement {
+  if (kind === 'cow') {
+    const canvas = createOffscreenCanvas(28, 22);
+    const ctx = canvas.getContext('2d')!;
+    drawMatrix(
+      ctx,
+      [
+        '.........HHHH.',
+        '.WWWWWWWWWWWW.',
+        'WWBBWWBBWWWEW.',
+        'WWWWBBWWWWPPW.',
+        '.WWWWWWWWWW...',
+        '.WW......WW...',
+        '.BB......BB...',
+      ],
+      { W: '#f1f5f9', B: '#334155', H: '#cbd5e1', E: '#0f172a', P: '#fda4af' },
+      2,
+      0,
+      6
+    );
+    return canvas;
+  }
+
+  if (kind === 'pig') {
+    const canvas = createOffscreenCanvas(24, 18);
+    const ctx = canvas.getContext('2d')!;
+    drawMatrix(
+      ctx,
+      [
+        '.PPPPPPPP...',
+        'PPPPPPPPEP..',
+        'PPPPPPPPNN..',
+        '.PPPPPPPP...',
+        '.DD....DD...',
+      ],
+      { P: '#f9a8d4', D: '#db2777', E: '#0f172a', N: '#f472b6' },
+      2,
+      0,
+      6
+    );
+    return canvas;
+  }
+
+  // chicken
+  const canvas = createOffscreenCanvas(18, 18);
+  const ctx = canvas.getContext('2d')!;
+  drawMatrix(
+    ctx,
+    [
+      '....RRR.',
+      '....WWE.',
+      '.WWWWWWB',
+      'WWWWWWW.',
+      '.WWWWW..',
+      '..Y..Y..',
+    ],
+    { W: '#f8fafc', R: '#ef4444', E: '#0f172a', B: '#f59e0b', Y: '#eab308' },
+    2,
+    1,
+    4
+  );
+  return canvas;
+}
+
+function generatePlayerSprite(pose: 'idle' | 'walkA' | 'walkB' | 'jump'): HTMLCanvasElement {
+  const canvas = createOffscreenCanvas(20, 36);
+  const ctx = canvas.getContext('2d')!;
+  const palette = {
+    H: '#4a2e1b', // Pelo
+    S: '#f1c29b', // Piel
+    E: '#1e293b', // Ojo
+    T: '#2563eb', // Camisa azul aventurero
+    B: '#1d4ed8', // Sombra camisa
+    P: '#475569', // Pantalón
+    F: '#3b2414', // Botas
+  };
+
+  const headAndTorso = [
+    '..HHHHHH..',
+    '.HHHHHHHH.',
+    '.HHSSSSSH.',
+    '..SSSSESS.',
+    '..SSSSSSS.',
+    '...SSSS...',
+    '..TTTTTT..',
+    '.TTTTTTTT.',
+    '.TTBBBBTT.',
+    '.SSBBBBSS.',
+    '..PPPPPP..',
+  ];
+
+  drawMatrix(ctx, headAndTorso, palette, 2, 0, 2);
+
+  if (pose === 'idle') {
+    drawMatrix(
+      ctx,
+      [
+        '..PP..PP..',
+        '..PP..PP..',
+        '..FF..FF..',
+      ],
+      palette,
+      2,
+      0,
+      24
+    );
+  } else if (pose === 'walkA') {
+    drawMatrix(
+      ctx,
+      [
+        '.PP....PP.',
+        'PP......PP',
+        'FF......FF',
+      ],
+      palette,
+      2,
+      0,
+      24
+    );
+  } else if (pose === 'walkB') {
+    drawMatrix(
+      ctx,
+      [
+        '...PPPP...',
+        '..PP..PP..',
+        '..FF..FF..',
+      ],
+      palette,
+      2,
+      0,
+      24
+    );
+  } else {
+    drawMatrix(
+      ctx,
+      [
+        '.PP...PP..',
+        '.FF...PP..',
+        '......FF..',
+      ],
+      palette,
+      2,
+      0,
+      24
+    );
+  }
+
+  return canvas;
+}
+
+function generateCrackStages(): HTMLCanvasElement[] {
+  const stages: HTMLCanvasElement[] = [];
+  for (let i = 0; i < 4; i++) {
+    const c = createOffscreenCanvas(TILE_SIZE, TILE_SIZE);
+    const ctx = c.getContext('2d')!;
+    ctx.strokeStyle = 'rgba(15, 23, 42, 0.85)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(12, 12);
+    ctx.lineTo(6, 5);
+    if (i >= 1) {
+      ctx.moveTo(12, 12);
+      ctx.lineTo(19, 8);
+      ctx.moveTo(12, 12);
+      ctx.lineTo(9, 20);
+    }
+    if (i >= 2) {
+      ctx.moveTo(6, 5);
+      ctx.lineTo(2, 9);
+      ctx.moveTo(19, 8);
+      ctx.lineTo(22, 16);
+    }
+    if (i >= 3) {
+      ctx.moveTo(9, 20);
+      ctx.lineTo(18, 22);
+      ctx.moveTo(12, 4);
+      ctx.lineTo(14, 12);
+    }
+    ctx.stroke();
+    stages.push(c);
+  }
+  return stages;
+}
+
+export function getSpriteAtlas(): SpriteAtlas {
+  if (cachedAtlas) return cachedAtlas;
+
+  const tiles = {} as Record<TileId, HTMLCanvasElement>;
+  for (const key of Object.values(TileId)) {
+    if (typeof key === 'number') {
+      tiles[key] = generateTileSprite(key);
+    }
+  }
+
+  const walls = {} as Record<WallId, HTMLCanvasElement>;
+  for (const key of Object.values(WallId)) {
+    if (typeof key === 'number') {
+      walls[key] = generateWallSprite(key);
+    }
+  }
+
+  const allItemIds: ItemId[] = [
+    'dirt',
+    'stone',
+    'cobble',
+    'wood',
+    'planks',
+    'torch',
+    'workbench',
+    'chest',
+    'bed',
+    'furnace',
+    'coal',
+    'iron_ore',
+    'gold_ore',
+    'gel',
+    'apple',
+    'berries',
+    'raw_meat',
+    'cooked_meat',
+    'bread',
+    'leather',
+    'feather',
+    'sapling',
+    'fiber',
+    'healing_potion',
+    'wood_pickaxe',
+    'stone_pickaxe',
+    'iron_pickaxe',
+    'wood_axe',
+    'stone_axe',
+    'wood_sword',
+    'stone_sword',
+    'iron_sword',
+    'gold_sword',
+  ];
+
+  const items = {} as Record<ItemId, HTMLCanvasElement>;
+  const itemDataUrls = {} as Record<ItemId, string>;
+  for (const id of allItemIds) {
+    const sprite = generateItemSprite(id, tiles);
+    items[id] = sprite;
+    itemDataUrls[id] = sprite.toDataURL('image/png');
+  }
+
+  cachedAtlas = {
+    tiles,
+    walls,
+    items,
+    itemDataUrls,
+    slimes: {
+      green: generateSlimeSprite('green'),
+      blue: generateSlimeSprite('blue'),
+      cave: generateSlimeSprite('cave'),
+    },
+    zombies: {
+      normal: generateZombieSprite(false),
+      explosive: generateZombieSprite(true),
+    },
+    animals: {
+      cow: generateAnimalSprite('cow'),
+      pig: generateAnimalSprite('pig'),
+      chicken: generateAnimalSprite('chicken'),
+    },
+    playerIdle: generatePlayerSprite('idle'),
+    playerWalkA: generatePlayerSprite('walkA'),
+    playerWalkB: generatePlayerSprite('walkB'),
+    playerJump: generatePlayerSprite('jump'),
+    crackStages: generateCrackStages(),
+  };
+
+  return cachedAtlas;
+}

@@ -1,0 +1,6 @@
+{
+  "name": "TerrariaLite Sandbox 2D",
+  "description": "Juego sandbox de supervivencia 2D estilo Terraria con generación procedural, minería, crafteo, iluminación dinámica y combate.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

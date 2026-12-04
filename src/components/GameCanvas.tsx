@@ -1,0 +1,139 @@
+'use client';
+
+import React, { useEffect, useRef } from 'react';
+import { GameEngine } from '../game/engine';
+import { GameScreenState } from '../game/types';
+
+interface GameCanvasProps {
+  engine: GameEngine | null;
+  screenState: GameScreenState;
+}
+
+export const GameCanvas: React.FC<GameCanvasProps> = ({ engine, screenState }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const screenRef = useRef<GameScreenState>(screenState);
+
+  useEffect(() => {
+    screenRef.current = screenState;
+    if (screenState !== 'PLAYING' && engine) {
+      engine.clearInputs();
+    }
+  }, [screenState, engine]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !engine) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const resize = () => {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+    };
+    resize();
+    window.addEventListener('resize', resize);
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (screenRef.current !== 'PLAYING') return;
+      if (e.code === 'KeyE' || e.code === 'Escape') {
+        if (!e.repeat) {
+          engine.toggleInventory(e.code === 'Escape' && engine.inventoryOpen ? false : undefined);
+        }
+        e.preventDefault();
+        return;
+      }
+      if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) {
+        e.preventDefault();
+      }
+      engine.setKey(e.code, true);
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      engine.setKey(e.code, false);
+    };
+
+    const onBlur = () => {
+      engine.clearInputs();
+    };
+
+    const onMouseMove = (e: MouseEvent) => {
+      const rect = canvas.getBoundingClientRect();
+      engine.mouseScreenX = e.clientX - rect.left;
+      engine.mouseScreenY = e.clientY - rect.top;
+    };
+
+    const onMouseDown = (e: MouseEvent) => {
+      if (screenRef.current !== 'PLAYING') return;
+      const rect = canvas.getBoundingClientRect();
+      engine.mouseScreenX = e.clientX - rect.left;
+      engine.mouseScreenY = e.clientY - rect.top;
+
+      if (e.button === 0) {
+        engine.mouseLeftDown = true;
+        engine.triggerLeftAttackOrStartMining();
+      } else if (e.button === 2) {
+        engine.mouseRightDown = true;
+        engine.handleRightClick();
+      }
+    };
+
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 0) engine.mouseLeftDown = false;
+      if (e.button === 2) engine.mouseRightDown = false;
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (screenRef.current !== 'PLAYING' || engine.inventoryOpen) return;
+      engine.cycleHotbar(e.deltaY > 0 ? 1 : -1);
+    };
+
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    canvas.addEventListener('mousemove', onMouseMove);
+    canvas.addEventListener('mousedown', onMouseDown);
+    window.addEventListener('mouseup', onMouseUp);
+    canvas.addEventListener('wheel', onWheel, { passive: true });
+    canvas.addEventListener('contextmenu', onContextMenu);
+
+    let animId = 0;
+    let lastTime = performance.now();
+
+    const frame = (now: number) => {
+      const dt = (now - lastTime) / 1000;
+      lastTime = now;
+
+      if (screenRef.current === 'PLAYING') {
+        engine.update(dt);
+      }
+      engine.render(ctx, canvas.width, canvas.height, now / 1000);
+      animId = requestAnimationFrame(frame);
+    };
+
+    animId = requestAnimationFrame(frame);
+
+    return () => {
+      cancelAnimationFrame(animId);
+      window.removeEventListener('resize', resize);
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      canvas.removeEventListener('mousemove', onMouseMove);
+      canvas.removeEventListener('mousedown', onMouseDown);
+      window.removeEventListener('mouseup', onMouseUp);
+      canvas.removeEventListener('wheel', onWheel);
+      canvas.removeEventListener('contextmenu', onContextMenu);
+    };
+  }, [engine]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="block w-full h-full cursor-crosshair pixelated"
+    />
+  );
+};

@@ -1,0 +1,3005 @@
+import { soundEngine } from './audio';
+import { SpriteAtlas, getSpriteAtlas } from './sprites';
+import {
+  AnimalEntity,
+  AnimalKind,
+  CHEST_SIZE,
+  CRAFTING_RECIPES,
+  CraftingRecipe,
+  DAY_DURATION_SEC,
+  DroppedItem,
+  EnemyEntity,
+  EnemyKind,
+  FloatingText,
+  HOTBAR_SIZE,
+  HudSnapshot,
+  INVENTORY_SIZE,
+  ITEM_DEFS,
+  InventorySlot,
+  ItemId,
+  MAX_REACH_TILES,
+  MAX_STACK,
+  Particle,
+  PlayerState,
+  SerializedWorld,
+  SlimeVariant,
+  TILE_DEFS,
+  TILE_SIZE,
+  TileId,
+  WORLD_HEIGHT,
+  WORLD_WIDTH,
+  WallId,
+} from './types';
+import { generateWorld } from './worldGen';
+
+const SAVE_STORAGE_KEY = 'terrarialite_world_save_v1';
+
+function encodeRle(arr: Uint8Array): number[] {
+  const out: number[] = [];
+  if (arr.length === 0) return out;
+  let current = arr[0];
+  let count = 1;
+  for (let i = 1; i < arr.length; i++) {
+    if (arr[i] === current) {
+      count++;
+    } else {
+      out.push(current, count);
+      current = arr[i];
+      count = 1;
+    }
+  }
+  out.push(current, count);
+  return out;
+}
+
+function decodeRle(rle: number[], expectedLength: number): Uint8Array | null {
+  const out = new Uint8Array(expectedLength);
+  let offset = 0;
+  for (let i = 0; i < rle.length; i += 2) {
+    const val = rle[i];
+    const count = rle[i + 1];
+    if (offset + count > expectedLength) return null;
+    out.fill(val, offset, offset + count);
+    offset += count;
+  }
+  return offset === expectedLength ? out : null;
+}
+
+function createInitialInventory(): InventorySlot[] {
+  const slots: InventorySlot[] = Array.from({ length: INVENTORY_SIZE }, () => ({
+    itemId: null,
+    count: 0,
+  }));
+  slots[0] = { itemId: 'wood_pickaxe', count: 1 };
+  slots[1] = { itemId: 'wood_axe', count: 1 };
+  slots[2] = { itemId: 'wood_sword', count: 1 };
+  slots[3] = { itemId: 'torch', count: 8 };
+  return slots;
+}
+
+export class GameEngine {
+  private atlas: SpriteAtlas;
+  private seed = 0;
+  private tiles: Uint8Array;
+  private walls: Uint8Array;
+  private lightGrid: Uint8Array;
+  private lightQueue: Int32Array;
+  private lightDirty = true;
+  private lastAmbientLight = -1;
+
+  public player: PlayerState;
+  public inventory: InventorySlot[];
+  public selectedSlot = 0;
+  public inventoryOpen = false;
+  public chests: Record<string, InventorySlot[]> = {};
+  public activeChestKey: string | null = null;
+
+  public enemies: EnemyEntity[] = [];
+  public animals: AnimalEntity[] = [];
+  public droppedItems: DroppedItem[] = [];
+  public particles: Particle[] = [];
+  public floatingTexts: FloatingText[] = [];
+
+  private nextEntityId = 1;
+  public timeOfDay = 0.38; // Empieza por la mañana (~09:00)
+  public dayCount = 1;
+  public lastSavedAt: number | null = null;
+
+  // Cámara
+  public camX = 0;
+  public camY = 0;
+  public viewW = 1280;
+  public viewH = 720;
+
+  // Inputs
+  private keys = new Set<string>();
+  public mouseScreenX = 0;
+  public mouseScreenY = 0;
+  public mouseLeftDown = false;
+  public mouseRightDown = false;
+  private jumpHeld = false;
+
+  // Minería actual y feel
+  private miningTileX = -1;
+  private miningTileY = -1;
+  private miningProgress = 0;
+  private miningMax = 1;
+  private miningSwingCooldown = 0;
+  private miningBufferTimer = 0;
+  private digSoundCooldown = 0;
+  private attackCooldown = 0;
+  private attackBufferTimer = 0;
+  private currentSwingId = 0;
+  private activeSwingDamage = 0;
+  private activeSwingKnockback = 0;
+  private activeSwingIsMelee = false;
+  private cameraShakeTimer = 0;
+  private cameraShakeIntensity = 0;
+  private blockPulses: { tx: number; ty: number; timer: number; maxTimer: number }[] = [];
+  private collapseQueue: { tx: number; ty: number; delay: number }[] = [];
+  private plantedSaplings: { tx: number; ty: number; timer: number }[] = [];
+  private spawnTimer = 2.0;
+  private animalSpawnTimer = 1.2;
+  private foodCooldown = 0;
+  private fuseSoundCooldown = 0;
+  private autoSaveTimer = 0;
+  private regenTimer = 0;
+  private hintCooldown = 0;
+
+  // Callbacks
+  private onHudUpdate: (snapshot: HudSnapshot) => void;
+  private onGameOver: () => void;
+  private hudSyncTimer = 0;
+
+  constructor(
+    onHudUpdate: (snapshot: HudSnapshot) => void,
+    onGameOver: () => void
+  ) {
+    this.atlas = getSpriteAtlas();
+    this.onHudUpdate = onHudUpdate;
+    this.onGameOver = onGameOver;
+
+    this.tiles = new Uint8Array(WORLD_WIDTH * WORLD_HEIGHT);
+    this.walls = new Uint8Array(WORLD_WIDTH * WORLD_HEIGHT);
+    this.lightGrid = new Uint8Array(WORLD_WIDTH * WORLD_HEIGHT);
+    this.lightQueue = new Int32Array(WORLD_WIDTH * WORLD_HEIGHT * 2);
+
+    this.inventory = createInitialInventory();
+    this.player = this.createDefaultPlayer(WORLD_WIDTH / 2, 34);
+
+    if (!this.loadFromStorage()) {
+      this.createNewWorld();
+    }
+  }
+
+  private createDefaultPlayer(tileX: number, tileY: number): PlayerState {
+    const px = tileX * TILE_SIZE + 2;
+    const py = tileY * TILE_SIZE - 12;
+    return {
+      x: px,
+      y: py,
+      vx: 0,
+      vy: 0,
+      width: 18,
+      height: 34,
+      hp: 100,
+      maxHp: 100,
+      facing: 1,
+      onGround: false,
+      walkCycle: 0,
+      swingTimer: 0,
+      swingDuration: 0.22,
+      aimAngle: 0,
+      swingAimAngle: 0,
+      swingRangePx: 68,
+      swingArcRad: (165 * Math.PI) / 180,
+      invulnTimer: 0,
+      spawnX: px,
+      spawnY: py,
+    };
+  }
+
+  public createNewWorld() {
+    const world = generateWorld();
+    this.seed = world.seed;
+    this.tiles = world.tiles;
+    this.walls = world.walls;
+    this.chests = world.chests;
+    this.activeChestKey = null;
+    this.inventory = createInitialInventory();
+    this.selectedSlot = 0;
+    this.player = this.createDefaultPlayer(world.spawnTileX, world.spawnTileY);
+    this.enemies = [];
+    this.animals = [];
+    this.droppedItems = [];
+    this.particles = [];
+    this.floatingTexts = [];
+    this.blockPulses = [];
+    this.collapseQueue = [];
+    this.plantedSaplings = [];
+    this.foodCooldown = 0;
+    this.timeOfDay = 0.38;
+    this.dayCount = 1;
+    this.lightDirty = true;
+    this.lastAmbientLight = -1;
+    this.camX = this.player.x - this.viewW / 2;
+    this.camY = this.player.y - this.viewH / 2;
+    this.saveToStorage();
+    this.emitHudSnapshot();
+  }
+
+  public respawnPlayer() {
+    this.player.x = this.player.spawnX;
+    this.player.y = this.player.spawnY;
+    this.player.vx = 0;
+    this.player.vy = 0;
+    this.player.hp = this.player.maxHp;
+    this.player.invulnTimer = 1.5;
+    this.enemies = this.enemies.filter((e) => {
+      const dx = e.x - this.player.x;
+      const dy = e.y - this.player.y;
+      return Math.hypot(dx, dy) > 220;
+    });
+    this.emitHudSnapshot();
+  }
+
+  public saveToStorage(): boolean {
+    if (typeof window === 'undefined') return false;
+    try {
+      const now = Date.now();
+      const payload: SerializedWorld = {
+        version: 1,
+        seed: this.seed,
+        width: WORLD_WIDTH,
+        height: WORLD_HEIGHT,
+        tilesRle: encodeRle(this.tiles),
+        wallsRle: encodeRle(this.walls),
+        chests: this.chests,
+        player: {
+          x: this.player.x,
+          y: this.player.y,
+          hp: this.player.hp,
+          spawnX: this.player.spawnX,
+          spawnY: this.player.spawnY,
+        },
+        inventory: this.inventory,
+        selectedSlot: this.selectedSlot,
+        timeOfDay: this.timeOfDay,
+        dayCount: this.dayCount,
+        savedAt: now,
+      };
+      window.localStorage.setItem(SAVE_STORAGE_KEY, JSON.stringify(payload));
+      this.lastSavedAt = now;
+      this.emitHudSnapshot();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public loadFromStorage(): boolean {
+    if (typeof window === 'undefined') return false;
+    try {
+      const raw = window.localStorage.getItem(SAVE_STORAGE_KEY);
+      if (!raw) return false;
+      const data = JSON.parse(raw) as SerializedWorld;
+      if (
+        data.version !== 1 ||
+        data.width !== WORLD_WIDTH ||
+        data.height !== WORLD_HEIGHT
+      ) {
+        return false;
+      }
+      const decodedTiles = decodeRle(data.tilesRle, WORLD_WIDTH * WORLD_HEIGHT);
+      const decodedWalls = decodeRle(data.wallsRle, WORLD_WIDTH * WORLD_HEIGHT);
+      if (!decodedTiles || !decodedWalls) return false;
+
+      this.seed = data.seed;
+      this.tiles = decodedTiles;
+      this.walls = decodedWalls;
+      this.chests = {};
+      if (data.chests && typeof data.chests === 'object') {
+        for (const [k, slots] of Object.entries(data.chests)) {
+          if (Array.isArray(slots)) {
+            const normalized: InventorySlot[] = slots
+              .slice(0, CHEST_SIZE)
+              .map((s) => ({ itemId: s?.itemId ?? null, count: s?.count ?? 0 }));
+            while (normalized.length < CHEST_SIZE) {
+              normalized.push({ itemId: null, count: 0 });
+            }
+            this.chests[k] = normalized;
+          }
+        }
+      }
+      this.activeChestKey = null;
+      this.enemies = [];
+      this.animals = [];
+      this.foodCooldown = 0;
+
+      this.inventory = data.inventory.slice(0, INVENTORY_SIZE);
+      while (this.inventory.length < INVENTORY_SIZE) {
+        this.inventory.push({ itemId: null, count: 0 });
+      }
+      this.selectedSlot = Math.max(0, Math.min(HOTBAR_SIZE - 1, data.selectedSlot ?? 0));
+      this.player = {
+        ...this.createDefaultPlayer(WORLD_WIDTH / 2, 34),
+        x: data.player.x,
+        y: data.player.y,
+        hp: Math.max(1, Math.min(100, data.player.hp || 100)),
+        spawnX: data.player.spawnX,
+        spawnY: data.player.spawnY,
+      };
+      this.timeOfDay = data.timeOfDay ?? 0.38;
+      this.dayCount = data.dayCount ?? 1;
+      this.lastSavedAt = data.savedAt ?? Date.now();
+      this.lightDirty = true;
+      this.lastAmbientLight = -1;
+      this.camX = this.player.x - this.viewW / 2;
+      this.camY = this.player.y - this.viewH / 2;
+      this.emitHudSnapshot();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public static hasSavedWorld(): boolean {
+    if (typeof window === 'undefined') return false;
+    return Boolean(window.localStorage.getItem(SAVE_STORAGE_KEY));
+  }
+
+  private getTile(tx: number, ty: number): TileId {
+    if (tx < 0 || tx >= WORLD_WIDTH || ty < 0 || ty >= WORLD_HEIGHT) {
+      return TileId.BEDROCK;
+    }
+    return this.tiles[ty * WORLD_WIDTH + tx] as TileId;
+  }
+
+  private setTile(tx: number, ty: number, tile: TileId) {
+    if (tx < 0 || tx >= WORLD_WIDTH || ty < 0 || ty >= WORLD_HEIGHT) return;
+    this.tiles[ty * WORLD_WIDTH + tx] = tile;
+    this.lightDirty = true;
+  }
+
+  private getWall(tx: number, ty: number): WallId {
+    if (tx < 0 || tx >= WORLD_WIDTH || ty < 0 || ty >= WORLD_HEIGHT) {
+      return WallId.NONE;
+    }
+    return this.walls[ty * WORLD_WIDTH + tx] as WallId;
+  }
+
+  private isSolidAt(tx: number, ty: number): boolean {
+    const id = this.getTile(tx, ty);
+    return TILE_DEFS[id].solid;
+  }
+
+  // Nivel de luz ambiental solar (3 de noche cerrada, 15 de día pleno)
+  private getAmbientSkyLight(): number {
+    // timeOfDay: 0 = medianoche, 0.25 = amanecer, 0.5 = mediodía, 0.75 = atardecer
+    const sunWave = Math.sin((this.timeOfDay - 0.25) * Math.PI * 2);
+    const normalized = Math.max(0, Math.min(1, (sunWave + 0.35) / 1.1));
+    return Math.round(3 + normalized * 12);
+  }
+
+  private recomputeLighting() {
+    const ambient = this.getAmbientSkyLight();
+    this.lightGrid.fill(0);
+
+    let qHead = 0;
+    let qTail = 0;
+    const queue = this.lightQueue;
+    const maxLen = queue.length;
+
+    const pushLight = (tx: number, ty: number, level: number) => {
+      const idx = ty * WORLD_WIDTH + tx;
+      if (level > this.lightGrid[idx]) {
+        this.lightGrid[idx] = level;
+        queue[qTail] = idx;
+        qTail = (qTail + 1) % maxLen;
+      }
+    };
+
+    // 1. Luz solar desde el cielo hacia abajo + antorchas
+    for (let x = 0; x < WORLD_WIDTH; x++) {
+      let sun = ambient;
+      for (let y = 0; y < WORLD_HEIGHT; y++) {
+        const idx = y * WORLD_WIDTH + x;
+        const tile = this.tiles[idx] as TileId;
+        const wall = this.walls[idx] as WallId;
+
+        if (tile === TileId.TORCH) {
+          pushLight(x, y, 14);
+        } else if (tile === TileId.FURNACE) {
+          pushLight(x, y, 11);
+        }
+
+        if (sun > 0) {
+          if (
+            tile === TileId.AIR ||
+            tile === TileId.TORCH ||
+            tile === TileId.WORKBENCH ||
+            tile === TileId.CHEST ||
+            tile === TileId.BED ||
+            tile === TileId.FURNACE ||
+            tile === TileId.SAPLING ||
+            tile === TileId.WOOD_LOG
+          ) {
+            if (wall !== WallId.NONE) {
+              sun = Math.max(0, sun - 2);
+            }
+            if (sun > 0) pushLight(x, y, sun);
+          } else if (tile === TileId.LEAVES) {
+            sun = Math.max(0, sun - 1);
+            if (sun > 0) pushLight(x, y, sun);
+          } else {
+            // Bloque sólido detiene la columna directa de sol
+            pushLight(x, y, Math.max(0, sun - 2));
+            sun = 0;
+          }
+        }
+      }
+    }
+
+    // 2. Propagación BFS de luz por vecindario
+    const dirs = [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ];
+
+    while (qHead !== qTail) {
+      const idx = queue[qHead];
+      qHead = (qHead + 1) % maxLen;
+      const currentLight = this.lightGrid[idx];
+      if (currentLight <= 1) continue;
+
+      const cx = idx % WORLD_WIDTH;
+      const cy = Math.floor(idx / WORLD_WIDTH);
+
+      for (let d = 0; d < 4; d++) {
+        const nx = cx + dirs[d][0];
+        const ny = cy + dirs[d][1];
+        if (nx < 0 || nx >= WORLD_WIDTH || ny < 0 || ny >= WORLD_HEIGHT) continue;
+        const nIdx = ny * WORLD_WIDTH + nx;
+        const nTile = this.tiles[nIdx] as TileId;
+        const decay = TILE_DEFS[nTile].solid ? 3 : 1;
+        const nextLevel = currentLight - decay;
+        if (nextLevel > this.lightGrid[nIdx]) {
+          this.lightGrid[nIdx] = nextLevel;
+          queue[qTail] = nIdx;
+          qTail = (qTail + 1) % maxLen;
+        }
+      }
+    }
+
+    this.lightDirty = false;
+    this.lastAmbientLight = ambient;
+  }
+
+  // Gestión de teclado e inputs
+  public setKey(code: string, down: boolean) {
+    if (down) {
+      this.keys.add(code);
+      if (code === 'Space' || code === 'KeyW' || code === 'ArrowUp') {
+        if (!this.jumpHeld && this.player.onGround && !this.inventoryOpen) {
+          this.player.vy = -445;
+          this.player.onGround = false;
+          soundEngine.playJump();
+        }
+        this.jumpHeld = true;
+      }
+      if (code.startsWith('Digit')) {
+        const num = parseInt(code.replace('Digit', ''), 10);
+        if (num >= 1 && num <= HOTBAR_SIZE) {
+          this.selectHotbarSlot(num - 1);
+        }
+      }
+    } else {
+      this.keys.delete(code);
+      if (code === 'Space' || code === 'KeyW' || code === 'ArrowUp') {
+        this.jumpHeld = false;
+        if (this.player.vy < -170) {
+          this.player.vy *= 0.55; // Salto variable
+        }
+      }
+    }
+  }
+
+  public clearInputs() {
+    this.keys.clear();
+    this.mouseLeftDown = false;
+    this.mouseRightDown = false;
+    this.jumpHeld = false;
+  }
+
+  public selectHotbarSlot(index: number) {
+    if (index < 0 || index >= HOTBAR_SIZE) return;
+    this.selectedSlot = index;
+    this.miningProgress = 0;
+    this.emitHudSnapshot();
+  }
+
+  public cycleHotbar(delta: number) {
+    const next = (this.selectedSlot + delta + HOTBAR_SIZE) % HOTBAR_SIZE;
+    this.selectHotbarSlot(next);
+  }
+
+  public toggleInventory(force?: boolean) {
+    this.inventoryOpen = force !== undefined ? force : !this.inventoryOpen;
+    if (this.inventoryOpen) {
+      this.mouseLeftDown = false;
+      this.mouseRightDown = false;
+    } else {
+      this.activeChestKey = null;
+    }
+    this.emitHudSnapshot();
+  }
+
+  public swapInventorySlots(a: number, b: number) {
+    if (a < 0 || b < 0 || a >= INVENTORY_SIZE || b >= INVENTORY_SIZE || a === b) return;
+    const slotA = this.inventory[a];
+    const slotB = this.inventory[b];
+
+    if (
+      slotA.itemId &&
+      slotA.itemId === slotB.itemId &&
+      ITEM_DEFS[slotA.itemId].stackable &&
+      slotB.count < MAX_STACK
+    ) {
+      const space = MAX_STACK - slotB.count;
+      const move = Math.min(space, slotA.count);
+      slotB.count += move;
+      slotA.count -= move;
+      if (slotA.count <= 0) slotA.itemId = null;
+    } else {
+      const temp = { ...slotA };
+      this.inventory[a] = { ...slotB };
+      this.inventory[b] = temp;
+    }
+    this.emitHudSnapshot();
+  }
+
+  public countItem(itemId: ItemId): number {
+    let total = 0;
+    for (const slot of this.inventory) {
+      if (slot.itemId === itemId) total += slot.count;
+    }
+    return total;
+  }
+
+  public addItem(itemId: ItemId, count: number): number {
+    let remaining = count;
+    const def = ITEM_DEFS[itemId];
+
+    if (def.stackable) {
+      for (const slot of this.inventory) {
+        if (slot.itemId === itemId && slot.count < MAX_STACK) {
+          const add = Math.min(remaining, MAX_STACK - slot.count);
+          slot.count += add;
+          remaining -= add;
+          if (remaining <= 0) break;
+        }
+      }
+    }
+
+    while (remaining > 0) {
+      const empty = this.inventory.find((s) => s.itemId === null);
+      if (!empty) break;
+      const add = def.stackable ? Math.min(remaining, MAX_STACK) : 1;
+      empty.itemId = itemId;
+      empty.count = add;
+      remaining -= add;
+    }
+
+    this.emitHudSnapshot();
+    return count - remaining;
+  }
+
+  private consumeItem(itemId: ItemId, count: number): boolean {
+    if (this.countItem(itemId) < count) return false;
+    let remaining = count;
+    for (let i = this.inventory.length - 1; i >= 0; i--) {
+      const slot = this.inventory[i];
+      if (slot.itemId === itemId) {
+        const take = Math.min(remaining, slot.count);
+        slot.count -= take;
+        remaining -= take;
+        if (slot.count <= 0) {
+          slot.itemId = null;
+          slot.count = 0;
+        }
+        if (remaining <= 0) break;
+      }
+    }
+    return true;
+  }
+
+  public isNearWorkbench(): boolean {
+    const ptx = Math.floor((this.player.x + this.player.width / 2) / TILE_SIZE);
+    const pty = Math.floor((this.player.y + this.player.height / 2) / TILE_SIZE);
+    for (let dy = -4; dy <= 4; dy++) {
+      for (let dx = -4; dx <= 4; dx++) {
+        if (this.getTile(ptx + dx, pty + dy) === TileId.WORKBENCH) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  public isNearFurnace(): boolean {
+    const ptx = Math.floor((this.player.x + this.player.width / 2) / TILE_SIZE);
+    const pty = Math.floor((this.player.y + this.player.height / 2) / TILE_SIZE);
+    for (let dy = -4; dy <= 4; dy++) {
+      for (let dx = -4; dx <= 4; dx++) {
+        if (this.getTile(ptx + dx, pty + dy) === TileId.FURNACE) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  public canCraft(recipe: CraftingRecipe): boolean {
+    if (recipe.requiresWorkbench && !this.isNearWorkbench()) return false;
+    if (recipe.requiresFurnace && !this.isNearFurnace()) return false;
+    for (const ing of recipe.ingredients) {
+      if (this.countItem(ing.itemId) < ing.count) return false;
+    }
+    return true;
+  }
+
+  public craftRecipe(recipeId: string): boolean {
+    const recipe = CRAFTING_RECIPES.find((r) => r.id === recipeId);
+    if (!recipe || !this.canCraft(recipe)) return false;
+
+    for (const ing of recipe.ingredients) {
+      this.consumeItem(ing.itemId, ing.count);
+    }
+    const added = this.addItem(recipe.result, recipe.resultCount);
+    if (added < recipe.resultCount) {
+      this.spawnDroppedItem(
+        recipe.result,
+        recipe.resultCount - added,
+        this.player.x + this.player.width / 2,
+        this.player.y
+      );
+    }
+    soundEngine.playCraft();
+    this.emitHudSnapshot();
+    return true;
+  }
+
+  private getChestKey(tx: number, ty: number): string {
+    return `${tx},${ty}`;
+  }
+
+  private getOrCreateChestSlots(key: string): InventorySlot[] {
+    if (!this.chests[key]) {
+      this.chests[key] = Array.from({ length: CHEST_SIZE }, () => ({
+        itemId: null,
+        count: 0,
+      }));
+    }
+    return this.chests[key];
+  }
+
+  public openChest(tx: number, ty: number) {
+    const key = this.getChestKey(tx, ty);
+    this.getOrCreateChestSlots(key);
+    this.activeChestKey = key;
+    this.inventoryOpen = true;
+    this.mouseLeftDown = false;
+    this.mouseRightDown = false;
+    soundEngine.playChest();
+    this.emitHudSnapshot();
+  }
+
+  public closeChest() {
+    this.activeChestKey = null;
+    this.inventoryOpen = false;
+    soundEngine.playChest();
+    this.emitHudSnapshot();
+  }
+
+  private swapSlotsBetween(
+    listA: InventorySlot[],
+    idxA: number,
+    listB: InventorySlot[],
+    idxB: number
+  ) {
+    const slotA = listA[idxA];
+    const slotB = listB[idxB];
+    if (!slotA || !slotB) return;
+
+    if (
+      slotA.itemId &&
+      slotA.itemId === slotB.itemId &&
+      ITEM_DEFS[slotA.itemId].stackable &&
+      slotB.count < MAX_STACK
+    ) {
+      const space = MAX_STACK - slotB.count;
+      const move = Math.min(space, slotA.count);
+      slotB.count += move;
+      slotA.count -= move;
+      if (slotA.count <= 0) {
+        slotA.itemId = null;
+        slotA.count = 0;
+      }
+    } else {
+      const temp = { ...slotA };
+      listA[idxA] = { ...slotB };
+      listB[idxB] = temp;
+    }
+  }
+
+  public swapChestSlots(a: number, b: number) {
+    if (!this.activeChestKey || a < 0 || b < 0 || a >= CHEST_SIZE || b >= CHEST_SIZE || a === b) {
+      return;
+    }
+    const chest = this.getOrCreateChestSlots(this.activeChestKey);
+    this.swapSlotsBetween(chest, a, chest, b);
+    this.saveToStorage();
+    this.emitHudSnapshot();
+  }
+
+  public swapInventoryAndChestSlot(invIdx: number, chestIdx: number, fromChest = false) {
+    if (
+      !this.activeChestKey ||
+      invIdx < 0 ||
+      invIdx >= INVENTORY_SIZE ||
+      chestIdx < 0 ||
+      chestIdx >= CHEST_SIZE
+    ) {
+      return;
+    }
+    const chest = this.getOrCreateChestSlots(this.activeChestKey);
+    if (fromChest) {
+      this.swapSlotsBetween(chest, chestIdx, this.inventory, invIdx);
+    } else {
+      this.swapSlotsBetween(this.inventory, invIdx, chest, chestIdx);
+    }
+    this.saveToStorage();
+    this.emitHudSnapshot();
+  }
+
+  public quickTransferToChest(invIdx: number) {
+    if (!this.activeChestKey || invIdx < 0 || invIdx >= INVENTORY_SIZE) return;
+    const src = this.inventory[invIdx];
+    if (!src.itemId || src.count <= 0) return;
+
+    const chest = this.getOrCreateChestSlots(this.activeChestKey);
+    const def = ITEM_DEFS[src.itemId];
+    let remaining = src.count;
+
+    if (def.stackable) {
+      for (const dst of chest) {
+        if (dst.itemId === src.itemId && dst.count < MAX_STACK) {
+          const add = Math.min(remaining, MAX_STACK - dst.count);
+          dst.count += add;
+          remaining -= add;
+          if (remaining <= 0) break;
+        }
+      }
+    }
+    for (const dst of chest) {
+      if (remaining <= 0) break;
+      if (dst.itemId === null) {
+        const add = def.stackable ? Math.min(remaining, MAX_STACK) : 1;
+        dst.itemId = src.itemId;
+        dst.count = add;
+        remaining -= add;
+      }
+    }
+
+    if (remaining !== src.count) {
+      src.count = remaining;
+      if (src.count <= 0) {
+        src.itemId = null;
+        src.count = 0;
+      }
+      soundEngine.playChest();
+      this.saveToStorage();
+      this.emitHudSnapshot();
+    }
+  }
+
+  public quickTransferToInventory(chestIdx: number) {
+    if (!this.activeChestKey || chestIdx < 0 || chestIdx >= CHEST_SIZE) return;
+    const chest = this.getOrCreateChestSlots(this.activeChestKey);
+    const src = chest[chestIdx];
+    if (!src.itemId || src.count <= 0) return;
+
+    const moved = this.addItem(src.itemId, src.count);
+    if (moved > 0) {
+      src.count -= moved;
+      if (src.count <= 0) {
+        src.itemId = null;
+        src.count = 0;
+      }
+      soundEngine.playChest();
+      this.saveToStorage();
+      this.emitHudSnapshot();
+    }
+  }
+
+  public consumeFoodItem(slotIndex = this.selectedSlot): boolean {
+    if (slotIndex < 0 || slotIndex >= INVENTORY_SIZE) return false;
+    const slot = this.inventory[slotIndex];
+    if (!slot.itemId || slot.count <= 0) return false;
+    const itemDef = ITEM_DEFS[slot.itemId];
+    if (itemDef.category !== 'consumable' || !itemDef.healAmount) return false;
+
+    const pcx = this.player.x + this.player.width / 2;
+    const pcy = this.player.y + this.player.height / 2;
+
+    if (this.foodCooldown > 0) {
+      this.addFloatingText(pcx, this.player.y - 10, 'Espera un momento', '#fbbf24');
+      return false;
+    }
+
+    if (this.player.hp >= this.player.maxHp) {
+      this.addFloatingText(pcx, this.player.y - 10, 'Vida al máximo', '#94a3b8');
+      return false;
+    }
+
+    const beforeHp = this.player.hp;
+    this.player.hp = Math.min(this.player.maxHp, this.player.hp + itemDef.healAmount);
+    const healed = Math.max(1, Math.round(this.player.hp - beforeHp));
+    slot.count -= 1;
+    if (slot.count <= 0) {
+      slot.itemId = null;
+      slot.count = 0;
+    }
+    this.foodCooldown = 0.85;
+
+    soundEngine.playHeal();
+    this.spawnBurstParticles(pcx, pcy - 4, '#4ade80', 10);
+    this.spawnBurstParticles(pcx, pcy - 6, '#fda4af', 5);
+    this.addFloatingText(pcx, this.player.y - 10, `+${healed} HP`, '#4ade80');
+    this.emitHudSnapshot();
+    return true;
+  }
+
+  private interactWithBed(tx: number, ty: number) {
+    this.player.spawnX = tx * TILE_SIZE + 3;
+    this.player.spawnY = ty * TILE_SIZE - 14;
+    const pcx = this.player.x + this.player.width / 2;
+    const pcy = this.player.y + this.player.height / 2;
+
+    const isNightOrDusk = this.timeOfDay < 0.24 || this.timeOfDay >= 0.72;
+    if (isNightOrDusk) {
+      if (this.timeOfDay >= 0.72) {
+        this.dayCount += 1;
+      }
+      this.timeOfDay = 0.27; // Amanecer fresco
+      this.lightDirty = true;
+      this.player.hp = Math.min(this.player.maxHp, this.player.hp + 30);
+
+      // Despejar monstruos nocturnos de superficie cercanos al despertar
+      this.enemies = this.enemies.filter((e) => {
+        const etx = Math.floor((e.x + e.width / 2) / TILE_SIZE);
+        const ety = Math.floor((e.y + e.height / 2) / TILE_SIZE);
+        const isSurface = this.getWall(etx, ety) === WallId.NONE;
+        const dist = Math.hypot(e.x - pcx, e.y - pcy);
+        return !(isSurface && dist < 720);
+      });
+
+      soundEngine.playHeal();
+      this.spawnBurstParticles(pcx, pcy, '#fde047', 12);
+      this.addFloatingText(
+        tx * TILE_SIZE + 12,
+        ty * TILE_SIZE - 10,
+        'Amaneció · Spawn guardado',
+        '#fde047'
+      );
+    } else {
+      this.player.hp = Math.min(this.player.maxHp, this.player.hp + 10);
+      soundEngine.playPlace();
+      this.addFloatingText(
+        tx * TILE_SIZE + 12,
+        ty * TILE_SIZE - 10,
+        'Punto de reaparición guardado',
+        '#7dd3fc'
+      );
+    }
+
+    this.saveToStorage();
+    this.emitHudSnapshot();
+  }
+
+  public handleRightClick() {
+    if (this.inventoryOpen) return;
+    const { tx, ty, inReach } = this.getTargetTile();
+
+    // 1. Interacción con bloques funcionales cercanos
+    if (inReach) {
+      const targetTile = this.getTile(tx, ty);
+      if (targetTile === TileId.WORKBENCH || targetTile === TileId.FURNACE) {
+        this.activeChestKey = null;
+        this.toggleInventory(true);
+        return;
+      }
+      if (targetTile === TileId.CHEST) {
+        this.openChest(tx, ty);
+        return;
+      }
+      if (targetTile === TileId.BED) {
+        this.interactWithBed(tx, ty);
+        return;
+      }
+    }
+
+    const activeSlot = this.inventory[this.selectedSlot];
+    if (!activeSlot.itemId || activeSlot.count <= 0) return;
+    const itemDef = ITEM_DEFS[activeSlot.itemId];
+
+    // 2. Si es un consumible curativo o alimento
+    if (itemDef.category === 'consumable' && itemDef.healAmount) {
+      this.consumeFoodItem(this.selectedSlot);
+      return;
+    }
+
+    // 3. Si es un bloque colocable
+    if (!inReach || itemDef.placesTile === undefined) return;
+    if (this.getTile(tx, ty) !== TileId.AIR) return;
+
+    const tileToPlace = itemDef.placesTile;
+    const tileDef = TILE_DEFS[tileToPlace];
+
+    // Evitar encerrarse dentro de un bloque sólido
+    if (tileDef.solid && this.aabbOverlapsTile(this.player, tx, ty)) {
+      return;
+    }
+
+    // Verificar soporte si lo requiere (ej. Mesa de trabajo, Cofre, Cama, Horno, Retoño)
+    if (tileDef.requiresSupportBelow) {
+      const below = this.getTile(tx, ty + 1);
+      if (!this.isSolidAt(tx, ty + 1)) {
+        this.addFloatingText(tx * TILE_SIZE + 12, ty * TILE_SIZE, 'Requiere suelo sólido', '#fbbf24');
+        return;
+      }
+      if (tileToPlace === TileId.SAPLING && below !== TileId.GRASS && below !== TileId.DIRT) {
+        this.addFloatingText(tx * TILE_SIZE + 12, ty * TILE_SIZE, 'Solo sobre césped o tierra', '#fbbf24');
+        return;
+      }
+    }
+
+    // Verificar que esté adyacente a otro tile o pared de fondo
+    const hasNeighbor =
+      this.getTile(tx + 1, ty) !== TileId.AIR ||
+      this.getTile(tx - 1, ty) !== TileId.AIR ||
+      this.getTile(tx, ty + 1) !== TileId.AIR ||
+      this.getTile(tx, ty - 1) !== TileId.AIR ||
+      this.getWall(tx, ty) !== WallId.NONE;
+
+    if (!hasNeighbor) return;
+
+    this.setTile(tx, ty, tileToPlace);
+    if (tileToPlace === TileId.SAPLING) {
+      this.plantedSaplings.push({ tx, ty, timer: 9 + Math.random() * 4 });
+    } else if (tileToPlace === TileId.CHEST) {
+      this.getOrCreateChestSlots(this.getChestKey(tx, ty));
+    }
+    activeSlot.count -= 1;
+    if (activeSlot.count <= 0) {
+      activeSlot.itemId = null;
+      activeSlot.count = 0;
+    }
+    soundEngine.playPlace();
+    this.emitHudSnapshot();
+  }
+
+  public triggerLeftAttackOrStartMining() {
+    if (this.inventoryOpen) return;
+    this.updateAimAngle();
+
+    const activeSlot = this.inventory[this.selectedSlot];
+    const itemDef = activeSlot.itemId ? ITEM_DEFS[activeSlot.itemId] : null;
+    if (!itemDef) return;
+
+    if (this.shouldPrioritizeCombat(itemDef)) {
+      if (this.attackCooldown > 0) {
+        // Ventana de input buffering de 120ms para combate
+        this.attackBufferTimer = 0.12;
+      } else {
+        this.startMeleeSwing(itemDef);
+      }
+      return;
+    }
+
+    // Buffer de 100ms para minería/tala continua
+    if (this.miningSwingCooldown > 0) {
+      this.miningBufferTimer = 0.1;
+    }
+  }
+
+  private updateAimAngle() {
+    const worldMouseX = this.camX + this.mouseScreenX;
+    const worldMouseY = this.camY + this.mouseScreenY;
+    const pcx = this.player.x + this.player.width / 2;
+    const pcy = this.player.y + this.player.height / 2;
+    this.player.aimAngle = Math.atan2(worldMouseY - pcy, worldMouseX - pcx);
+  }
+
+  private normalizeAngle(rad: number): number {
+    let a = rad;
+    while (a > Math.PI) a -= Math.PI * 2;
+    while (a < -Math.PI) a += Math.PI * 2;
+    return a;
+  }
+
+  private boxIntersectsSweepArc(
+    box: { x: number; y: number; width: number; height: number },
+    originX: number,
+    originY: number,
+    aimAngle: number,
+    rangePx: number,
+    arcRad: number
+  ): boolean {
+    const closestX = Math.max(box.x, Math.min(originX, box.x + box.width));
+    const closestY = Math.max(box.y, Math.min(originY, box.y + box.height));
+    const closestDist = Math.hypot(closestX - originX, closestY - originY);
+
+    if (closestDist > rangePx) return false;
+    if (closestDist <= 18) return true; // Contacto directo siempre conecta
+
+    const halfArc = arcRad / 2;
+    const samplePoints: [number, number][] = [
+      [closestX, closestY],
+      [box.x + box.width / 2, box.y + box.height / 2],
+      [box.x, box.y],
+      [box.x + box.width, box.y],
+      [box.x, box.y + box.height],
+      [box.x + box.width, box.y + box.height],
+    ];
+
+    for (const [px, py] of samplePoints) {
+      const dist = Math.hypot(px - originX, py - originY);
+      if (dist > rangePx) continue;
+      const ang = Math.atan2(py - originY, px - originX);
+      if (Math.abs(this.normalizeAngle(ang - aimAngle)) <= halfArc) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private shouldPrioritizeCombat(itemDef: (typeof ITEM_DEFS)[ItemId] | null): boolean {
+    if (!itemDef) return false;
+    if (itemDef.category === 'sword') return true;
+    if (itemDef.category !== 'pickaxe' && itemDef.category !== 'axe') return false;
+
+    // Si es herramienta, priorizar combate si hay un enemigo o animal en rango cerca del cursor o dentro del arco
+    const pcx = this.player.x + this.player.width / 2;
+    const pcy = this.player.y + this.player.height / 2;
+    const worldMouseX = this.camX + this.mouseScreenX;
+    const worldMouseY = this.camY + this.mouseScreenY;
+    const rangePx = itemDef.attackRange ?? 62;
+    const arcRad = (165 * Math.PI) / 180;
+
+    for (const enemy of this.enemies) {
+      const ecx = enemy.x + enemy.width / 2;
+      const ecy = enemy.y + enemy.height / 2;
+      const distToCursor = Math.hypot(ecx - worldMouseX, ecy - worldMouseY);
+      if (
+        this.boxIntersectsSweepArc(enemy, pcx, pcy, this.player.aimAngle, rangePx, arcRad) &&
+        distToCursor <= TILE_SIZE * 2.5
+      ) {
+        return true;
+      }
+    }
+
+    for (const animal of this.animals) {
+      const acx = animal.x + animal.width / 2;
+      const acy = animal.y + animal.height / 2;
+      const distToCursor = Math.hypot(acx - worldMouseX, acy - worldMouseY);
+      if (
+        this.boxIntersectsSweepArc(animal, pcx, pcy, this.player.aimAngle, rangePx, arcRad) &&
+        distToCursor <= TILE_SIZE * 2.2
+      ) {
+        return true;
+      }
+    }
+
+    return false;
+  }
+
+  private startMeleeSwing(itemDef: (typeof ITEM_DEFS)[ItemId]) {
+    this.updateAimAngle();
+    const cooldown = itemDef.attackCooldown ?? 0.28;
+    const swingDuration = Math.min(0.22, cooldown * 0.85);
+
+    this.attackCooldown = cooldown;
+    this.attackBufferTimer = 0;
+    this.miningProgress = 0;
+    this.miningTileX = -1;
+    this.miningTileY = -1;
+
+    this.currentSwingId += 1;
+    this.activeSwingIsMelee = true;
+    this.activeSwingDamage = itemDef.meleeDamage ?? itemDef.power ?? 12;
+    this.activeSwingKnockback = itemDef.knockback ?? 230;
+
+    this.player.swingAimAngle = this.player.aimAngle;
+    this.player.swingRangePx = itemDef.attackRange ?? 68;
+    this.player.swingArcRad = (165 * Math.PI) / 180;
+    this.player.swingDuration = swingDuration;
+    this.player.swingTimer = swingDuration;
+    this.player.facing = Math.cos(this.player.swingAimAngle) >= 0 ? 1 : -1;
+
+    soundEngine.playSwing();
+    this.evaluateActiveMeleeHits();
+  }
+
+  private evaluateActiveMeleeHits() {
+    if (!this.activeSwingIsMelee || this.player.swingTimer <= 0) return;
+
+    const pcx = this.player.x + this.player.width / 2;
+    const pcy = this.player.y + this.player.height / 2;
+    let landedHit = false;
+
+    for (const enemy of this.enemies) {
+      if (enemy.lastHitSwingId === this.currentSwingId || enemy.hitCooldown > 0) {
+        continue;
+      }
+
+      if (
+        this.boxIntersectsSweepArc(
+          enemy,
+          pcx,
+          pcy,
+          this.player.swingAimAngle,
+          this.player.swingRangePx,
+          this.player.swingArcRad
+        )
+      ) {
+        const ecx = enemy.x + enemy.width / 2;
+        const ecy = enemy.y + enemy.height / 2;
+        const knockDir =
+          Math.abs(ecx - pcx) > 4
+            ? Math.sign(ecx - pcx)
+            : Math.cos(this.player.swingAimAngle) >= 0
+            ? 1
+            : -1;
+
+        enemy.hp -= this.activeSwingDamage;
+        enemy.hitFlash = 0.08; // 80ms hit-flash blanco
+        enemy.stunTimer = 0.26;
+        enemy.hitCooldown = this.player.swingDuration;
+        enemy.lastHitSwingId = this.currentSwingId;
+        enemy.vx = knockDir * this.activeSwingKnockback;
+        enemy.vy = Math.min(enemy.vy, -195);
+        enemy.onGround = false;
+
+        if (
+          enemy.kind === 'explosive_zombie' &&
+          enemy.hp > 0 &&
+          !enemy.fuseActive &&
+          (enemy.hp <= enemy.maxHp * 0.5 || Math.hypot(ecx - pcx, ecy - pcy) <= 95)
+        ) {
+          enemy.fuseActive = true;
+          enemy.fuseTimer = enemy.fuseDuration;
+        }
+
+        landedHit = true;
+        const hitColor =
+          enemy.kind === 'explosive_zombie'
+            ? '#facc15'
+            : enemy.kind === 'zombie'
+            ? '#84cc16'
+            : enemy.variant === 'cave'
+            ? '#d8b4fe'
+            : '#86efac';
+        this.spawnBurstParticles(ecx, ecy, hitColor, 8);
+        this.addFloatingText(
+          ecx + (Math.random() - 0.5) * 14,
+          enemy.y - 8,
+          `-${this.activeSwingDamage}`,
+          '#fef08a'
+        );
+      }
+    }
+
+    for (const animal of this.animals) {
+      if (animal.lastHitSwingId === this.currentSwingId || animal.hitCooldown > 0) {
+        continue;
+      }
+
+      if (
+        this.boxIntersectsSweepArc(
+          animal,
+          pcx,
+          pcy,
+          this.player.swingAimAngle,
+          this.player.swingRangePx,
+          this.player.swingArcRad
+        )
+      ) {
+        const acx = animal.x + animal.width / 2;
+        const acy = animal.y + animal.height / 2;
+        const knockDir: 1 | -1 =
+          Math.abs(acx - pcx) > 4
+            ? acx >= pcx
+              ? 1
+              : -1
+            : Math.cos(this.player.swingAimAngle) >= 0
+            ? 1
+            : -1;
+
+        animal.hp -= this.activeSwingDamage;
+        animal.hitFlash = 0.08;
+        animal.stunTimer = 0.22;
+        animal.hitCooldown = this.player.swingDuration;
+        animal.lastHitSwingId = this.currentSwingId;
+        animal.vx = knockDir * (this.activeSwingKnockback * 0.85);
+        animal.vy = Math.min(animal.vy, -175);
+        animal.onGround = false;
+        animal.aiState = 'flee';
+        animal.fleeTimer = 2.8;
+        animal.walkDir = knockDir;
+        animal.facing = knockDir;
+
+        landedHit = true;
+        this.spawnBurstParticles(acx, acy, '#fda4af', 7);
+        this.addFloatingText(
+          acx + (Math.random() - 0.5) * 12,
+          animal.y - 8,
+          `-${this.activeSwingDamage}`,
+          '#fef08a'
+        );
+      }
+    }
+
+    if (landedHit) {
+      soundEngine.playHit();
+      this.cameraShakeIntensity = 2.6;
+      this.cameraShakeTimer = 0.1;
+      this.cleanupDeadEnemies();
+      this.cleanupDeadAnimals();
+    }
+  }
+
+  private cleanupDeadEnemies() {
+    const alive: EnemyEntity[] = [];
+    for (const enemy of this.enemies) {
+      if (enemy.hp <= 0) {
+        const cx = enemy.x + enemy.width / 2;
+        const cy = enemy.y + enemy.height / 2;
+        if (enemy.kind === 'slime') {
+          this.spawnBurstParticles(cx, cy, enemy.variant === 'cave' ? '#c084fc' : '#4ade80', 14);
+          this.spawnDroppedItem('gel', 1 + Math.floor(Math.random() * 2), cx, cy);
+          if (enemy.variant === 'cave' && Math.random() < 0.45) {
+            this.spawnDroppedItem('iron_ore', 1, cx, cy);
+          } else if (Math.random() < 0.2) {
+            this.spawnDroppedItem('apple', 1, cx, cy);
+          }
+        } else if (enemy.kind === 'zombie') {
+          this.spawnBurstParticles(cx, cy, '#65a30d', 15);
+          this.spawnDroppedItem('fiber', 1 + Math.floor(Math.random() * 2), cx, cy);
+          if (Math.random() < 0.4) {
+            this.spawnDroppedItem('iron_ore', 1, cx, cy);
+          } else if (Math.random() < 0.35) {
+            this.spawnDroppedItem('bread', 1, cx, cy);
+          }
+        } else {
+          // explosive_zombie eliminado antes de detonar
+          this.spawnBurstParticles(cx, cy, '#facc15', 16);
+          this.spawnDroppedItem('coal', 1 + Math.floor(Math.random() * 2), cx, cy);
+          if (Math.random() < 0.4) {
+            this.spawnDroppedItem('gel', 2, cx, cy);
+          }
+        }
+      } else {
+        alive.push(enemy);
+      }
+    }
+    this.enemies = alive;
+  }
+
+  private cleanupDeadAnimals() {
+    const alive: AnimalEntity[] = [];
+    for (const animal of this.animals) {
+      if (animal.hp <= 0) {
+        const cx = animal.x + animal.width / 2;
+        const cy = animal.y + animal.height / 2;
+        this.spawnBurstParticles(cx, cy, '#f8fafc', 12);
+        this.spawnDroppedItem('raw_meat', animal.kind === 'chicken' ? 1 : 1 + Math.floor(Math.random() * 2), cx, cy);
+        if (animal.kind === 'cow') {
+          this.spawnDroppedItem('leather', 1 + Math.floor(Math.random() * 2), cx, cy);
+        } else if (animal.kind === 'chicken') {
+          this.spawnDroppedItem('feather', 1 + Math.floor(Math.random() * 2), cx, cy);
+        } else if (animal.kind === 'pig' && Math.random() < 0.35) {
+          this.spawnDroppedItem('leather', 1, cx, cy);
+        }
+      } else {
+        alive.push(animal);
+      }
+    }
+    this.animals = alive;
+  }
+
+  private getTargetTile(): { tx: number; ty: number; inReach: boolean } {
+    const wx = this.camX + this.mouseScreenX;
+    const wy = this.camY + this.mouseScreenY;
+    const tx = Math.floor(wx / TILE_SIZE);
+    const ty = Math.floor(wy / TILE_SIZE);
+
+    const pcx = this.player.x + this.player.width / 2;
+    const pcy = this.player.y + this.player.height / 2;
+    const tcx = tx * TILE_SIZE + TILE_SIZE / 2;
+    const tcy = ty * TILE_SIZE + TILE_SIZE / 2;
+    const distTiles = Math.hypot(tcx - pcx, tcy - pcy) / TILE_SIZE;
+
+    const inBounds = tx >= 0 && tx < WORLD_WIDTH && ty >= 0 && ty < WORLD_HEIGHT;
+    return { tx, ty, inReach: inBounds && distTiles <= MAX_REACH_TILES };
+  }
+
+  // Smart Cursor: selecciona automáticamente el recurso más útil dentro de un radio de 16px del puntero
+  private getSmartMiningTarget(): { tx: number; ty: number; inReach: boolean; snapped: boolean } {
+    const wx = this.camX + this.mouseScreenX;
+    const wy = this.camY + this.mouseScreenY;
+    const exactTx = Math.floor(wx / TILE_SIZE);
+    const exactTy = Math.floor(wy / TILE_SIZE);
+
+    const pcx = this.player.x + this.player.width / 2;
+    const pcy = this.player.y + this.player.height / 2;
+    const snapRadiusPx = 16;
+
+    let bestScore = -Infinity;
+    let bestTx = exactTx;
+    let bestTy = exactTy;
+    let found = false;
+
+    const getTilePriority = (tile: TileId): number => {
+      switch (tile) {
+        case TileId.GOLD_ORE:
+        case TileId.IRON_ORE:
+        case TileId.COAL_ORE:
+          return 125;
+        case TileId.CHEST:
+        case TileId.FURNACE:
+        case TileId.BED:
+        case TileId.WOOD_LOG:
+        case TileId.WORKBENCH:
+          return 108;
+        case TileId.STONE:
+        case TileId.COBBLE:
+        case TileId.PLANKS:
+          return 90;
+        case TileId.GRASS:
+        case TileId.DIRT:
+          return 75;
+        case TileId.TORCH:
+        case TileId.SAPLING:
+          return 58;
+        case TileId.LEAVES:
+          return 32;
+        default:
+          return 0;
+      }
+    };
+
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const cx = exactTx + dx;
+        const cy = exactTy + dy;
+        if (cx < 0 || cx >= WORLD_WIDTH || cy < 0 || cy >= WORLD_HEIGHT) continue;
+
+        const tile = this.getTile(cx, cy);
+        if (tile === TileId.AIR || tile === TileId.BEDROCK) continue;
+
+        const tcx = cx * TILE_SIZE + TILE_SIZE / 2;
+        const tcy = cy * TILE_SIZE + TILE_SIZE / 2;
+        if (Math.hypot(tcx - pcx, tcy - pcy) / TILE_SIZE > MAX_REACH_TILES) continue;
+
+        const nearestX = Math.max(cx * TILE_SIZE, Math.min(wx, (cx + 1) * TILE_SIZE));
+        const nearestY = Math.max(cy * TILE_SIZE, Math.min(wy, (cy + 1) * TILE_SIZE));
+        const distToBox = Math.hypot(wx - nearestX, wy - nearestY);
+        if (distToBox > snapRadiusPx) continue;
+
+        const score = getTilePriority(tile) - distToBox * 3.0;
+        if (score > bestScore) {
+          bestScore = score;
+          bestTx = cx;
+          bestTy = cy;
+          found = true;
+        }
+      }
+    }
+
+    if (found) {
+      return {
+        tx: bestTx,
+        ty: bestTy,
+        inReach: true,
+        snapped: bestTx !== exactTx || bestTy !== exactTy,
+      };
+    }
+
+    const fallback = this.getTargetTile();
+    return { ...fallback, snapped: false };
+  }
+
+  private aabbOverlapsTile(
+    box: { x: number; y: number; width: number; height: number },
+    tx: number,
+    ty: number
+  ): boolean {
+    const rx = tx * TILE_SIZE;
+    const ry = ty * TILE_SIZE;
+    return (
+      box.x < rx + TILE_SIZE &&
+      box.x + box.width > rx &&
+      box.y < ry + TILE_SIZE &&
+      box.y + box.height > ry
+    );
+  }
+
+  private moveWithCollision(
+    entity: { x: number; y: number; vx: number; vy: number; width: number; height: number; onGround: boolean },
+    dt: number
+  ) {
+    // Eje X
+    entity.x += entity.vx * dt;
+    entity.x = Math.max(TILE_SIZE, Math.min((WORLD_WIDTH - 1) * TILE_SIZE - entity.width, entity.x));
+
+    const minTyX = Math.floor(entity.y / TILE_SIZE);
+    const maxTyX = Math.floor((entity.y + entity.height - 0.01) / TILE_SIZE);
+    const minTxX = Math.floor(entity.x / TILE_SIZE);
+    const maxTxX = Math.floor((entity.x + entity.width - 0.01) / TILE_SIZE);
+
+    for (let ty = minTyX; ty <= maxTyX; ty++) {
+      for (let tx = minTxX; tx <= maxTxX; tx++) {
+        if (this.isSolidAt(tx, ty)) {
+          if (entity.vx > 0) {
+            entity.x = tx * TILE_SIZE - entity.width;
+            entity.vx = 0;
+          } else if (entity.vx < 0) {
+            entity.x = (tx + 1) * TILE_SIZE;
+            entity.vx = 0;
+          }
+        }
+      }
+    }
+
+    // Eje Y
+    entity.y += entity.vy * dt;
+    entity.onGround = false;
+
+    const minTyY = Math.floor(entity.y / TILE_SIZE);
+    const maxTyY = Math.floor((entity.y + entity.height - 0.01) / TILE_SIZE);
+    const minTxY = Math.floor(entity.x / TILE_SIZE);
+    const maxTxY = Math.floor((entity.x + entity.width - 0.01) / TILE_SIZE);
+
+    for (let ty = minTyY; ty <= maxTyY; ty++) {
+      for (let tx = minTxY; tx <= maxTxY; tx++) {
+        if (this.isSolidAt(tx, ty)) {
+          if (entity.vy > 0) {
+            entity.y = ty * TILE_SIZE - entity.height;
+            entity.vy = 0;
+            entity.onGround = true;
+          } else if (entity.vy < 0) {
+            entity.y = (ty + 1) * TILE_SIZE;
+            entity.vy = 0;
+          }
+        }
+      }
+    }
+  }
+
+  private spawnDroppedItem(itemId: ItemId, count: number, x: number, y: number) {
+    this.droppedItems.push({
+      id: this.nextEntityId++,
+      itemId,
+      count,
+      x: x - 8,
+      y: y - 8,
+      vx: (Math.random() - 0.5) * 90,
+      vy: -140 - Math.random() * 60,
+      age: 0,
+    });
+  }
+
+  private spawnBurstParticles(x: number, y: number, color: string, count: number) {
+    for (let i = 0; i < count; i++) {
+      this.particles.push({
+        x,
+        y,
+        vx: (Math.random() - 0.5) * 180,
+        vy: -60 - Math.random() * 140,
+        life: 0.3 + Math.random() * 0.25,
+        maxLife: 0.55,
+        color,
+        size: 3 + Math.floor(Math.random() * 3),
+      });
+    }
+  }
+
+  private addFloatingText(x: number, y: number, text: string, color: string) {
+    this.floatingTexts.push({
+      x,
+      y,
+      vy: -38,
+      text,
+      color,
+      life: 0.9,
+      maxLife: 0.9,
+    });
+  }
+
+  public update(dtRaw: number) {
+    const dt = Math.min(0.05, dtRaw);
+
+    // Ciclo día/noche
+    this.timeOfDay += dt / DAY_DURATION_SEC;
+    if (this.timeOfDay >= 1) {
+      this.timeOfDay -= 1;
+      this.dayCount += 1;
+    }
+
+    const currentAmbient = this.getAmbientSkyLight();
+    if (this.lightDirty || currentAmbient !== this.lastAmbientLight) {
+      this.recomputeLighting();
+    }
+
+    // Cooldowns y buffers de combate / minería
+    this.updateAimAngle();
+    if (this.attackCooldown > 0) this.attackCooldown = Math.max(0, this.attackCooldown - dt);
+    if (this.attackBufferTimer > 0) this.attackBufferTimer = Math.max(0, this.attackBufferTimer - dt);
+    if (this.miningSwingCooldown > 0) this.miningSwingCooldown = Math.max(0, this.miningSwingCooldown - dt);
+    if (this.miningBufferTimer > 0) this.miningBufferTimer = Math.max(0, this.miningBufferTimer - dt);
+    if (this.cameraShakeTimer > 0) this.cameraShakeTimer = Math.max(0, this.cameraShakeTimer - dt);
+    if (this.digSoundCooldown > 0) this.digSoundCooldown -= dt;
+    if (this.hintCooldown > 0) this.hintCooldown -= dt;
+    if (this.foodCooldown > 0) this.foodCooldown = Math.max(0, this.foodCooldown - dt);
+    if (this.fuseSoundCooldown > 0) this.fuseSoundCooldown = Math.max(0, this.fuseSoundCooldown - dt);
+    if (this.player.swingTimer > 0) {
+      this.player.swingTimer = Math.max(0, this.player.swingTimer - dt);
+      if (this.player.swingTimer === 0) {
+        this.activeSwingIsMelee = false;
+      }
+    }
+    if (this.player.invulnTimer > 0) this.player.invulnTimer = Math.max(0, this.player.invulnTimer - dt);
+
+    // Actualizar pulsos de bloques, colapso en cascada de árboles y crecimiento de retoños
+    this.updateEnvironmentProcesses(dt);
+
+    // Regeneración pasiva lenta
+    this.regenTimer += dt;
+    if (this.regenTimer >= 4.5 && this.player.hp < this.player.maxHp) {
+      this.regenTimer = 0;
+      this.player.hp = Math.min(this.player.maxHp, this.player.hp + 2);
+    }
+
+    // Movimiento horizontal del jugador
+    if (!this.inventoryOpen) {
+      const moveLeft = this.keys.has('KeyA') || this.keys.has('ArrowLeft');
+      const moveRight = this.keys.has('KeyD') || this.keys.has('ArrowRight');
+      const dir = (moveRight ? 1 : 0) - (moveLeft ? 1 : 0);
+
+      const targetSpeed = dir * 215;
+      const accel = this.player.onGround ? 1850 : 1200;
+      if (this.player.vx < targetSpeed) {
+        this.player.vx = Math.min(targetSpeed, this.player.vx + accel * dt);
+      } else if (this.player.vx > targetSpeed) {
+        this.player.vx = Math.max(targetSpeed, this.player.vx - accel * dt);
+      }
+
+      if (dir !== 0) {
+        this.player.facing = dir > 0 ? 1 : -1;
+        this.player.walkCycle += dt * 11;
+      } else {
+        this.player.walkCycle = 0;
+      }
+
+      if ((this.keys.has('Space') || this.keys.has('KeyW') || this.keys.has('ArrowUp')) && this.player.onGround) {
+        this.player.vy = -445;
+        this.player.onGround = false;
+        soundEngine.playJump();
+      }
+    } else {
+      this.player.vx *= 0.8;
+    }
+
+    // Gravedad + colisión del jugador
+    this.player.vy = Math.min(640, this.player.vy + 1220 * dt);
+    this.moveWithCollision(this.player, dt);
+
+    // Minería / ataque mantenido con clic izquierdo
+    this.updateMiningAndCombat(dt);
+
+    // Actualizar ítems tirados en el suelo
+    this.updateDroppedItems(dt);
+
+    // Actualizar fauna pasiva y enemigos
+    this.updateAnimals(dt);
+    this.updateEnemies(dt);
+
+    // Actualizar partículas y textos flotantes
+    this.updateEffects(dt);
+
+    // Cámara suave centrada en el jugador y limitada al mundo
+    const targetCamX = this.player.x + this.player.width / 2 - this.viewW / 2;
+    const targetCamY = this.player.y + this.player.height / 2 - this.viewH / 2;
+    const maxCamX = Math.max(0, WORLD_WIDTH * TILE_SIZE - this.viewW);
+    const maxCamY = Math.max(0, WORLD_HEIGHT * TILE_SIZE - this.viewH);
+    this.camX += (Math.max(0, Math.min(maxCamX, targetCamX)) - this.camX) * Math.min(1, dt * 10);
+    this.camY += (Math.max(0, Math.min(maxCamY, targetCamY)) - this.camY) * Math.min(1, dt * 10);
+
+    // Auto-guardado cada 30 segundos
+    this.autoSaveTimer += dt;
+    if (this.autoSaveTimer >= 30) {
+      this.autoSaveTimer = 0;
+      this.saveToStorage();
+    }
+
+    // Sincronización periódica del HUD (~10 Hz)
+    this.hudSyncTimer += dt;
+    if (this.hudSyncTimer >= 0.1) {
+      this.hudSyncTimer = 0;
+      this.emitHudSnapshot();
+    }
+  }
+
+  private updateMiningAndCombat(dt: number) {
+    if (this.inventoryOpen) {
+      this.miningProgress = 0;
+      this.miningTileX = -1;
+      this.miningTileY = -1;
+      this.attackBufferTimer = 0;
+      this.miningBufferTimer = 0;
+      return;
+    }
+
+    // Evaluar impactos durante el barrido activo del arma
+    if (this.activeSwingIsMelee && this.player.swingTimer > 0) {
+      this.evaluateActiveMeleeHits();
+    }
+
+    const activeSlot = this.inventory[this.selectedSlot];
+    const itemDef = activeSlot.itemId ? ITEM_DEFS[activeSlot.itemId] : null;
+
+    // Ejecutar ataque por Auto-Swing (clic mantenido) o por Input Buffering (120ms)
+    const wantsCombatSwing =
+      itemDef !== null &&
+      (this.mouseLeftDown || this.attackBufferTimer > 0) &&
+      this.shouldPrioritizeCombat(itemDef);
+
+    if (wantsCombatSwing && itemDef) {
+      this.miningProgress = 0;
+      if (this.attackCooldown <= 0) {
+        this.startMeleeSwing(itemDef);
+      }
+      return;
+    }
+
+    const wantsMine = this.mouseLeftDown || this.miningBufferTimer > 0;
+    if (!wantsMine) {
+      this.miningProgress = 0;
+      this.miningTileX = -1;
+      this.miningTileY = -1;
+      return;
+    }
+
+    // Si es espada y no pudo atacar aún por cooldown, mantener en espera sin minar
+    if (itemDef?.category === 'sword') {
+      return;
+    }
+
+    const { tx, ty, inReach } = this.getSmartMiningTarget();
+    if (!inReach) {
+      this.miningProgress = 0;
+      return;
+    }
+
+    const tile = this.getTile(tx, ty);
+    if (tile === TileId.AIR || tile === TileId.BEDROCK) {
+      this.miningProgress = 0;
+      return;
+    }
+
+    const tileDef = TILE_DEFS[tile];
+    const toolTier =
+      itemDef?.category === 'pickaxe' || itemDef?.category === 'axe'
+        ? itemDef.tier ?? 1
+        : 0;
+
+    if (tileDef.preferredTool === 'pickaxe' && toolTier < tileDef.requiredTier) {
+      if (this.hintCooldown <= 0) {
+        this.hintCooldown = 1.2;
+        this.addFloatingText(
+          tx * TILE_SIZE + 12,
+          ty * TILE_SIZE,
+          tileDef.requiredTier >= 2 ? 'Requiere Pico de Piedra' : 'Requiere Pico',
+          '#f87171'
+        );
+      }
+      this.miningProgress = 0;
+      return;
+    }
+
+    // Calcular velocidad según herramienta
+    let speed = 1.0;
+    if (itemDef) {
+      if (itemDef.category === tileDef.preferredTool) {
+        speed = itemDef.power ?? 1.5;
+      } else if (itemDef.category === 'pickaxe' || itemDef.category === 'axe') {
+        speed = 1.15;
+      }
+    }
+
+    // Cambio suave de objetivo si el bloque anterior ya se rompió o movimos el cursor
+    if (tx !== this.miningTileX || ty !== this.miningTileY) {
+      this.miningTileX = tx;
+      this.miningTileY = ty;
+      this.miningProgress = 0;
+      this.miningMax = Math.max(0.06, tileDef.hardness / speed);
+    }
+
+    this.activeSwingIsMelee = false;
+    this.player.facing = tx * TILE_SIZE + 12 >= this.player.x + this.player.width / 2 ? 1 : -1;
+    this.player.swingAimAngle = this.player.aimAngle;
+
+    // Las hojas y retoños se rompen de 1 golpe instantáneo con cualquier herramienta o mano
+    if (tile === TileId.LEAVES || tile === TileId.SAPLING) {
+      if (this.miningSwingCooldown <= 0) {
+        this.miningBufferTimer = 0;
+        this.miningSwingCooldown = 0.14;
+        this.player.swingDuration = 0.14;
+        this.player.swingTimer = 0.14;
+        this.breakTile(tx, ty, true);
+        this.miningProgress = 0;
+        this.miningTileX = -1;
+        this.miningTileY = -1;
+      }
+      return;
+    }
+
+    // Auto-swing de minería/tala con pulso visual y chispas/astillas por golpe
+    if (this.miningSwingCooldown <= 0) {
+      const swingInterval = itemDef?.attackCooldown ? Math.max(0.16, itemDef.attackCooldown * 0.68) : 0.22;
+      this.miningBufferTimer = 0;
+      this.miningSwingCooldown = swingInterval;
+      this.player.swingDuration = Math.min(0.18, swingInterval);
+      this.player.swingTimer = this.player.swingDuration;
+
+      this.addBlockPulse(tx, ty, 0.13);
+      this.spawnTileHitParticles(tx, ty, tile, 3);
+      if (this.digSoundCooldown <= 0) {
+        this.digSoundCooldown = 0.15;
+        soundEngine.playDig();
+      }
+    }
+
+    this.miningProgress += dt;
+    if (this.miningProgress >= this.miningMax) {
+      this.breakTile(tx, ty, true);
+      this.miningProgress = 0;
+      this.miningTileX = -1;
+      this.miningTileY = -1;
+    }
+  }
+
+  private addBlockPulse(tx: number, ty: number, duration = 0.13) {
+    const existing = this.blockPulses.find((b) => b.tx === tx && b.ty === ty);
+    if (existing) {
+      existing.timer = duration;
+      existing.maxTimer = duration;
+    } else {
+      this.blockPulses.push({ tx, ty, timer: duration, maxTimer: duration });
+    }
+  }
+
+  private getTileParticleColor(tile: TileId): string {
+    if (tile === TileId.GRASS || tile === TileId.LEAVES || tile === TileId.SAPLING) {
+      return Math.random() < 0.5 ? '#4ade80' : '#22c55e';
+    }
+    if (
+      tile === TileId.DIRT ||
+      tile === TileId.WOOD_LOG ||
+      tile === TileId.PLANKS ||
+      tile === TileId.WORKBENCH ||
+      tile === TileId.CHEST
+    ) {
+      return Math.random() < 0.5 ? '#854d27' : '#a16207';
+    }
+    if (tile === TileId.BED) return '#ef4444';
+    if (tile === TileId.FURNACE) return '#fb923c';
+    if (tile === TileId.GOLD_ORE) return '#facc15';
+    if (tile === TileId.IRON_ORE) return '#fb923c';
+    if (tile === TileId.COAL_ORE) return '#334155';
+    return '#94a3b8';
+  }
+
+  private spawnTileHitParticles(tx: number, ty: number, tile: TileId, count: number) {
+    const cx = tx * TILE_SIZE + TILE_SIZE / 2;
+    const cy = ty * TILE_SIZE + TILE_SIZE / 2;
+    for (let i = 0; i < count; i++) {
+      this.particles.push({
+        x: cx + (Math.random() - 0.5) * 14,
+        y: cy + (Math.random() - 0.5) * 14,
+        vx: (Math.random() - 0.5) * 140,
+        vy: tile === TileId.LEAVES ? -25 + Math.random() * 40 : -50 - Math.random() * 110,
+        life: tile === TileId.LEAVES ? 0.55 + Math.random() * 0.35 : 0.28 + Math.random() * 0.2,
+        maxLife: 0.9,
+        color: this.getTileParticleColor(tile),
+        size: tile === TileId.LEAVES ? 4 : 3,
+      });
+    }
+  }
+
+  private breakTile(tx: number, ty: number, triggerCascade = true) {
+    const tile = this.getTile(tx, ty);
+    if (tile === TileId.AIR || tile === TileId.BEDROCK) return;
+    const tileDef = TILE_DEFS[tile];
+
+    this.setTile(tx, ty, TileId.AIR);
+    soundEngine.playBreak();
+
+    const cx = tx * TILE_SIZE + TILE_SIZE / 2;
+    const cy = ty * TILE_SIZE + TILE_SIZE / 2;
+    this.spawnTileHitParticles(tx, ty, tile, tile === TileId.LEAVES ? 10 : 8);
+
+    // Si es un cofre, expulsar todo su contenido y cerrar si estaba abierto
+    if (tile === TileId.CHEST) {
+      const key = this.getChestKey(tx, ty);
+      const slots = this.chests[key];
+      if (slots) {
+        for (const s of slots) {
+          if (s.itemId && s.count > 0) {
+            this.spawnDroppedItem(s.itemId, s.count, cx, cy);
+          }
+        }
+        delete this.chests[key];
+      }
+      if (this.activeChestKey === key) {
+        this.activeChestKey = null;
+        this.inventoryOpen = false;
+        this.emitHudSnapshot();
+      }
+    }
+
+    // Micro-sacudido de cámara al romper bloques duros (piedra/minerales)
+    if (
+      tile === TileId.STONE ||
+      tile === TileId.COBBLE ||
+      tile === TileId.COAL_ORE ||
+      tile === TileId.IRON_ORE ||
+      tile === TileId.GOLD_ORE
+    ) {
+      this.cameraShakeIntensity = 1.9;
+      this.cameraShakeTimer = 0.08;
+    }
+
+    if (tile === TileId.LEAVES) {
+      const r = Math.random();
+      if (r < 0.45) this.spawnDroppedItem('fiber', 1, cx, cy);
+      if (Math.random() < 0.28) this.spawnDroppedItem('sapling', 1, cx, cy);
+      if (Math.random() < 0.18) this.spawnDroppedItem('apple', 1, cx, cy);
+      if (Math.random() < 0.14) this.spawnDroppedItem('berries', 1, cx, cy);
+      if (Math.random() < 0.22) this.spawnDroppedItem('wood', 1, cx, cy);
+    } else if (tileDef.dropItem) {
+      this.spawnDroppedItem(tileDef.dropItem, tileDef.dropCount ?? 1, cx, cy);
+    }
+
+    // Si encima había una mesa de trabajo, cofre, cama, horno o retoño sin soporte, romperlo también
+    const above = this.getTile(tx, ty - 1);
+    if (TILE_DEFS[above].requiresSupportBelow) {
+      this.breakTile(tx, ty - 1, false);
+    }
+
+    // Colapso en cascada de tronco superior y copa cuando se tala un árbol
+    if (triggerCascade && tile === TileId.WOOD_LOG) {
+      this.scheduleTreeCollapse(tx, ty - 1);
+    }
+  }
+
+  private isTreeTrunkGrounded(startX: number, startY: number): boolean {
+    const visited = new Set<number>();
+    const queue: [number, number][] = [[startX, startY]];
+    let steps = 0;
+
+    while (queue.length > 0 && steps < 45) {
+      const [cx, cy] = queue.shift()!;
+      const key = cy * WORLD_WIDTH + cx;
+      if (visited.has(key)) continue;
+      visited.add(key);
+      steps++;
+
+      const below = this.getTile(cx, cy + 1);
+      if (below === TileId.GRASS || below === TileId.DIRT || below === TileId.STONE || below === TileId.PLANKS) {
+        return true;
+      }
+
+      const neighbors: [number, number][] = [
+        [cx, cy + 1],
+        [cx, cy - 1],
+        [cx - 1, cy],
+        [cx + 1, cy],
+      ];
+      for (const [nx, ny] of neighbors) {
+        if (this.getTile(nx, ny) === TileId.WOOD_LOG) {
+          queue.push([nx, ny]);
+        }
+      }
+    }
+    return false;
+  }
+
+  private scheduleTreeCollapse(startX: number, startY: number) {
+    if (this.getTile(startX, startY) !== TileId.WOOD_LOG) return;
+    if (this.isTreeTrunkGrounded(startX, startY)) return;
+
+    // Recopilar troncos superiores conectados y hojas de la copa
+    const trunkLogs: [number, number][] = [];
+    const visitedLogs = new Set<number>();
+    const logQueue: [number, number][] = [[startX, startY]];
+
+    while (logQueue.length > 0 && trunkLogs.length < 24) {
+      const [cx, cy] = logQueue.shift()!;
+      const key = cy * WORLD_WIDTH + cx;
+      if (visitedLogs.has(key) || this.getTile(cx, cy) !== TileId.WOOD_LOG) continue;
+      visitedLogs.add(key);
+      trunkLogs.push([cx, cy]);
+
+      for (const [nx, ny] of [
+        [cx, cy - 1],
+        [cx - 1, cy],
+        [cx + 1, cy],
+      ]) {
+        if (this.getTile(nx, ny) === TileId.WOOD_LOG) {
+          logQueue.push([nx, ny]);
+        }
+      }
+    }
+
+    // Ordenar de abajo hacia arriba para efecto cascada natural
+    trunkLogs.sort((a, b) => b[1] - a[1]);
+
+    const queuedKeys = new Set<number>(
+      this.collapseQueue.map((item) => item.ty * WORLD_WIDTH + item.tx)
+    );
+
+    trunkLogs.forEach(([lx, ly], idx) => {
+      const logDelay = 0.085 * (idx + 1);
+      const logKey = ly * WORLD_WIDTH + lx;
+      if (!queuedKeys.has(logKey)) {
+        queuedKeys.add(logKey);
+        this.collapseQueue.push({ tx: lx, ty: ly, delay: logDelay });
+      }
+
+      // Buscar hojas de la copa alrededor de los troncos que caen
+      for (let dy = -2; dy <= 1; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          const fx = lx + dx;
+          const fy = ly + dy;
+          if (fx < 0 || fx >= WORLD_WIDTH || fy < 0 || fy >= WORLD_HEIGHT) continue;
+          if (this.getTile(fx, fy) !== TileId.LEAVES) continue;
+          const fKey = fy * WORLD_WIDTH + fx;
+          if (queuedKeys.has(fKey)) continue;
+          queuedKeys.add(fKey);
+          this.collapseQueue.push({
+            tx: fx,
+            ty: fy,
+            delay: logDelay + 0.08 + (Math.abs(dx) + Math.abs(dy)) * 0.035,
+          });
+        }
+      }
+    });
+  }
+
+  private updateEnvironmentProcesses(dt: number) {
+    // 1. Pulsos de impacto en bloques
+    this.blockPulses = this.blockPulses.filter((p) => {
+      p.timer -= dt;
+      return p.timer > 0;
+    });
+
+    // 2. Cola de colapso en cascada de árboles
+    if (this.collapseQueue.length > 0) {
+      const remaining: { tx: number; ty: number; delay: number }[] = [];
+      for (const item of this.collapseQueue) {
+        item.delay -= dt;
+        if (item.delay <= 0) {
+          const current = this.getTile(item.tx, item.ty);
+          if (current === TileId.WOOD_LOG || current === TileId.LEAVES) {
+            this.breakTile(item.tx, item.ty, false);
+          }
+        } else {
+          remaining.push(item);
+        }
+      }
+      this.collapseQueue = remaining;
+    }
+
+    // 3. Crecimiento de retoños plantados
+    if (this.plantedSaplings.length > 0) {
+      const nextSaplings: { tx: number; ty: number; timer: number }[] = [];
+      for (const sap of this.plantedSaplings) {
+        if (this.getTile(sap.tx, sap.ty) !== TileId.SAPLING) continue;
+        sap.timer -= dt;
+        if (sap.timer <= 0) {
+          this.growSaplingTree(sap.tx, sap.ty);
+        } else {
+          nextSaplings.push(sap);
+        }
+      }
+      this.plantedSaplings = nextSaplings;
+    }
+  }
+
+  private growSaplingTree(tx: number, ty: number) {
+    const trunkHeight = 4 + Math.floor(Math.random() * 3);
+    for (let h = 0; h < trunkHeight; h++) {
+      const curY = ty - h;
+      if (curY <= 2) break;
+      const cur = this.getTile(tx, curY);
+      if (cur === TileId.AIR || cur === TileId.SAPLING || cur === TileId.LEAVES) {
+        this.setTile(tx, curY, TileId.WOOD_LOG);
+      } else {
+        break;
+      }
+    }
+    const topY = ty - trunkHeight + 1;
+    for (let dy = -2; dy <= 1; dy++) {
+      const radius = dy === -2 ? 1 : 2;
+      for (let dx = -radius; dx <= radius; dx++) {
+        if (dx === 0 && dy >= 0) continue;
+        const lx = tx + dx;
+        const ly = topY + dy;
+        if (lx > 1 && lx < WORLD_WIDTH - 1 && ly > 1 && this.getTile(lx, ly) === TileId.AIR) {
+          this.setTile(lx, ly, TileId.LEAVES);
+        }
+      }
+    }
+    this.spawnTileHitParticles(tx, topY, TileId.LEAVES, 10);
+  }
+
+  private updateDroppedItems(dt: number) {
+    const pcx = this.player.x + this.player.width / 2;
+    const pcy = this.player.y + this.player.height / 2;
+    const remaining: DroppedItem[] = [];
+    const magnetRadius = 76;
+
+    for (const drop of this.droppedItems) {
+      drop.age += dt;
+      drop.vy = Math.min(520, drop.vy + 900 * dt);
+      drop.vx *= 0.93;
+
+      const prevVy = drop.vy;
+      const box = {
+        x: drop.x,
+        y: drop.y,
+        vx: drop.vx,
+        vy: drop.vy,
+        width: 14,
+        height: 14,
+        onGround: false,
+      };
+      this.moveWithCollision(box, dt);
+      drop.x = box.x;
+      drop.y = box.y;
+      drop.vx = box.vx;
+      // Rebote suave al caer sobre suelo sólido
+      drop.vy = box.onGround && prevVy > 115 ? -prevVy * 0.34 : box.vy;
+
+      const dcx = drop.x + 7;
+      const dcy = drop.y + 7;
+      const dist = Math.hypot(pcx - dcx, pcy - dcy);
+
+      // Magnetismo suave hacia el jugador dentro del radio de recolección
+      if (drop.age > 0.18 && dist < magnetRadius) {
+        const pullSpeed = 240 + (magnetRadius - dist) * 2.8;
+        drop.x += ((pcx - dcx) / Math.max(1, dist)) * pullSpeed * dt;
+        drop.y += ((pcy - dcy) / Math.max(1, dist)) * pullSpeed * dt;
+      }
+
+      if (drop.age > 0.18 && dist < 24) {
+        const picked = this.addItem(drop.itemId, drop.count);
+        if (picked > 0) {
+          soundEngine.playPickup();
+          drop.count -= picked;
+        }
+      }
+
+      if (drop.count > 0 && drop.age < 120) {
+        remaining.push(drop);
+      }
+    }
+    this.droppedItems = remaining;
+  }
+
+  private updateAnimals(dt: number) {
+    this.animalSpawnTimer -= dt;
+    if (this.animalSpawnTimer <= 0 && this.animals.length < 7) {
+      this.animalSpawnTimer = 5.0 + Math.random() * 4.5;
+      this.trySpawnAnimal();
+    }
+
+    const pcx = this.player.x + this.player.width / 2;
+    const pcy = this.player.y + this.player.height / 2;
+
+    for (const animal of this.animals) {
+      if (animal.hitFlash > 0) animal.hitFlash = Math.max(0, animal.hitFlash - dt);
+      if (animal.hitCooldown > 0) animal.hitCooldown = Math.max(0, animal.hitCooldown - dt);
+      if (animal.stunTimer > 0) animal.stunTimer = Math.max(0, animal.stunTimer - dt);
+
+      if (animal.stunTimer > 0) {
+        if (animal.onGround) {
+          animal.vx *= Math.pow(0.05, dt);
+        }
+      } else {
+        if (animal.aiState === 'flee') {
+          animal.fleeTimer -= dt;
+          if (animal.fleeTimer <= 0) {
+            animal.aiState = 'idle';
+            animal.aiTimer = 1.2 + Math.random() * 1.5;
+          }
+        } else {
+          animal.aiTimer -= dt;
+          if (animal.aiTimer <= 0) {
+            const roll = Math.random();
+            if (roll < 0.35) {
+              animal.aiState = 'idle';
+              animal.aiTimer = 1.4 + Math.random() * 2.0;
+            } else if (roll < 0.58) {
+              animal.aiState = 'graze';
+              animal.aiTimer = 1.8 + Math.random() * 1.8;
+            } else {
+              animal.aiState = 'wander';
+              animal.aiTimer = 2.0 + Math.random() * 2.5;
+              animal.walkDir = Math.random() < 0.5 ? -1 : 1;
+              animal.facing = animal.walkDir;
+            }
+          }
+        }
+
+        const baseSpeed =
+          animal.kind === 'chicken' ? 56 : animal.kind === 'pig' ? 50 : 44;
+
+        if (animal.aiState === 'wander' || animal.aiState === 'flee') {
+          const speed = animal.aiState === 'flee' ? baseSpeed * 2.35 : baseSpeed;
+          animal.vx = animal.walkDir * speed;
+          animal.facing = animal.walkDir;
+          animal.walkCycle += dt * (animal.aiState === 'flee' ? 14 : 7);
+
+          // Saltar obstáculos de 1 bloque al caminar o huir
+          const frontX =
+            animal.walkDir > 0
+              ? Math.floor((animal.x + animal.width + 4) / TILE_SIZE)
+              : Math.floor((animal.x - 4) / TILE_SIZE);
+          const feetTy = Math.floor((animal.y + animal.height - 2) / TILE_SIZE);
+          if (
+            animal.onGround &&
+            this.isSolidAt(frontX, feetTy) &&
+            !this.isSolidAt(frontX, feetTy - 1)
+          ) {
+            animal.vy = -295;
+            animal.onGround = false;
+          } else if (
+            animal.onGround &&
+            this.isSolidAt(frontX, feetTy) &&
+            this.isSolidAt(frontX, feetTy - 1)
+          ) {
+            animal.walkDir = animal.walkDir === 1 ? -1 : 1;
+            animal.facing = animal.walkDir;
+          }
+        } else {
+          animal.vx *= 0.8;
+          animal.walkCycle = 0;
+        }
+      }
+
+      animal.vy = Math.min(580, animal.vy + 1150 * dt);
+      this.moveWithCollision(animal, dt);
+    }
+
+    this.animals = this.animals.filter((a) => {
+      const dist = Math.hypot(a.x - pcx, a.y - pcy);
+      return dist < 1200;
+    });
+  }
+
+  private trySpawnAnimal() {
+    // Los animales aparecen en superficie durante el día o atardecer suave
+    if (this.getAmbientSkyLight() <= 7) return;
+    const ptx = Math.floor(this.player.x / TILE_SIZE);
+    const offset = (Math.random() < 0.5 ? -1 : 1) * (10 + Math.floor(Math.random() * 20));
+    const tx = Math.max(4, Math.min(WORLD_WIDTH - 5, ptx + offset));
+
+    for (let y = 8; y < 58; y++) {
+      const ground = this.getTile(tx, y + 1);
+      if (
+        this.getTile(tx, y) === TileId.AIR &&
+        this.getTile(tx, y - 1) === TileId.AIR &&
+        (ground === TileId.GRASS || ground === TileId.DIRT) &&
+        this.getWall(tx, y) === WallId.NONE
+      ) {
+        const roll = Math.random();
+        const kind: AnimalKind = roll < 0.36 ? 'cow' : roll < 0.72 ? 'pig' : 'chicken';
+        const spec =
+          kind === 'cow'
+            ? { width: 24, height: 18, hp: 38 }
+            : kind === 'pig'
+            ? { width: 20, height: 14, hp: 28 }
+            : { width: 14, height: 14, hp: 16 };
+
+        this.animals.push({
+          id: this.nextEntityId++,
+          kind,
+          x: tx * TILE_SIZE,
+          y: y * TILE_SIZE - 4,
+          vx: 0,
+          vy: 0,
+          width: spec.width,
+          height: spec.height,
+          hp: spec.hp,
+          maxHp: spec.hp,
+          onGround: false,
+          aiState: 'wander',
+          aiTimer: 1.5 + Math.random() * 2,
+          walkDir: Math.random() < 0.5 ? -1 : 1,
+          walkCycle: 0,
+          fleeTimer: 0,
+          hitFlash: 0,
+          stunTimer: 0,
+          hitCooldown: 0,
+          lastHitSwingId: -1,
+          facing: 1,
+        });
+        break;
+      }
+    }
+  }
+
+  private detonateExplosiveZombie(source: EnemyEntity) {
+    const ex = source.x + source.width / 2;
+    const ey = source.y + source.height / 2;
+    const blastRadiusPx = 80;
+    const maxDmg = 36;
+
+    // Marcar como muerto
+    source.hp = 0;
+
+    soundEngine.playExplosion();
+    this.cameraShakeIntensity = 7.5;
+    this.cameraShakeTimer = 0.28;
+
+    this.spawnBurstParticles(ex, ey, '#f97316', 22);
+    this.spawnBurstParticles(ex, ey, '#fde047', 16);
+    this.spawnBurstParticles(ex, ey, '#475569', 14);
+
+    // Destrucción de bloques dentro del radio (protegiendo bedrock, cofres, camas y hornos)
+    const centerTx = Math.floor(ex / TILE_SIZE);
+    const centerTy = Math.floor(ey / TILE_SIZE);
+    for (let dy = -2; dy <= 2; dy++) {
+      for (let dx = -2; dx <= 2; dx++) {
+        if (dx * dx + dy * dy > 5) continue;
+        const tx = centerTx + dx;
+        const ty = centerTy + dy;
+        if (tx <= 0 || tx >= WORLD_WIDTH - 1 || ty <= 0 || ty >= WORLD_HEIGHT - 1) continue;
+        const tile = this.getTile(tx, ty);
+        if (
+          tile === TileId.AIR ||
+          tile === TileId.BEDROCK ||
+          tile === TileId.CHEST ||
+          tile === TileId.BED ||
+          tile === TileId.FURNACE ||
+          tile === TileId.WORKBENCH
+        ) {
+          continue;
+        }
+        const def = TILE_DEFS[tile];
+        this.setTile(tx, ty, TileId.AIR);
+        if (def.dropItem && Math.random() < 0.55) {
+          this.spawnDroppedItem(def.dropItem, 1, tx * TILE_SIZE + 12, ty * TILE_SIZE + 12);
+        }
+      }
+    }
+
+    // Daño y empuje radial al jugador
+    const pcx = this.player.x + this.player.width / 2;
+    const pcy = this.player.y + this.player.height / 2;
+    const playerDist = Math.hypot(pcx - ex, pcy - ey);
+    if (playerDist < blastRadiusPx && this.player.invulnTimer <= 0) {
+      const falloff = 1 - playerDist / blastRadiusPx;
+      const dmg = Math.max(8, Math.round(maxDmg * falloff));
+      const knockDir = pcx >= ex ? 1 : -1;
+      this.player.hp = Math.max(0, this.player.hp - dmg);
+      this.player.invulnTimer = 0.9;
+      this.player.vx = knockDir * (260 + falloff * 180);
+      this.player.vy = -290;
+      soundEngine.playHurt();
+      this.addFloatingText(pcx, this.player.y - 10, `-${dmg}`, '#f87171');
+      this.emitHudSnapshot();
+      if (this.player.hp <= 0) {
+        this.onGameOver();
+      }
+    }
+
+    // Daño radial a otras entidades cercanas
+    for (const other of this.enemies) {
+      if (other.id === source.id || other.hp <= 0) continue;
+      const ocx = other.x + other.width / 2;
+      const ocy = other.y + other.height / 2;
+      const d = Math.hypot(ocx - ex, ocy - ey);
+      if (d < blastRadiusPx) {
+        const falloff = 1 - d / blastRadiusPx;
+        other.hp -= Math.round(35 * falloff);
+        other.hitFlash = 0.09;
+        other.vx = (ocx >= ex ? 1 : -1) * 240;
+        other.vy = -220;
+      }
+    }
+
+    for (const animal of this.animals) {
+      const acx = animal.x + animal.width / 2;
+      const acy = animal.y + animal.height / 2;
+      const d = Math.hypot(acx - ex, acy - ey);
+      if (d < blastRadiusPx) {
+        const falloff = 1 - d / blastRadiusPx;
+        animal.hp -= Math.round(32 * falloff);
+        animal.hitFlash = 0.09;
+        animal.vx = (acx >= ex ? 1 : -1) * 240;
+        animal.vy = -200;
+      }
+    }
+    this.cleanupDeadAnimals();
+  }
+
+  private updateEnemies(dt: number) {
+    this.spawnTimer -= dt;
+    if (this.spawnTimer <= 0 && this.enemies.length < 9) {
+      this.spawnTimer = 5.0 + Math.random() * 4.5;
+      this.trySpawnEnemy();
+    }
+
+    const pcx = this.player.x + this.player.width / 2;
+    const pcy = this.player.y + this.player.height / 2;
+    let explodedAny = false;
+
+    for (const enemy of this.enemies) {
+      if (enemy.hp <= 0) continue;
+      if (enemy.hitFlash > 0) enemy.hitFlash = Math.max(0, enemy.hitFlash - dt);
+      if (enemy.hitCooldown > 0) enemy.hitCooldown = Math.max(0, enemy.hitCooldown - dt);
+      if (enemy.stunTimer > 0) enemy.stunTimer = Math.max(0, enemy.stunTimer - dt);
+
+      const ecx = enemy.x + enemy.width / 2;
+      const ecy = enemy.y + enemy.height / 2;
+      const distToPlayer = Math.hypot(pcx - ecx, pcy - ecy);
+      const dirToPlayer: 1 | -1 = pcx >= ecx ? 1 : -1;
+
+      if (enemy.kind === 'explosive_zombie') {
+        if (!enemy.fuseActive && distToPlayer <= 58) {
+          enemy.fuseActive = true;
+          enemy.fuseTimer = enemy.fuseDuration;
+          soundEngine.playFuse();
+        }
+        if (enemy.fuseActive) {
+          enemy.fuseTimer -= dt;
+          if (this.fuseSoundCooldown <= 0) {
+            this.fuseSoundCooldown = 0.24;
+            soundEngine.playFuse();
+          }
+          if (enemy.fuseTimer <= 0) {
+            this.detonateExplosiveZombie(enemy);
+            explodedAny = true;
+            continue;
+          }
+        }
+      }
+
+      if (enemy.stunTimer > 0) {
+        if (enemy.onGround) {
+          enemy.vx *= Math.pow(0.05, dt);
+        }
+      } else if (enemy.kind === 'slime') {
+        enemy.facing = dirToPlayer;
+        if (enemy.onGround) {
+          enemy.vx *= 0.8;
+          enemy.jumpCooldown -= dt;
+          if (enemy.jumpCooldown <= 0) {
+            enemy.jumpCooldown = 1.0 + Math.random() * 1.1;
+            enemy.vy = enemy.variant === 'cave' ? -380 : -340;
+            enemy.vx = dirToPlayer * (enemy.variant === 'blue' ? 145 : 115);
+            enemy.onGround = false;
+          }
+        }
+      } else {
+        // Zombie o Zombie Explosivo: camina hacia el jugador y salta obstáculos de 1 bloque
+        enemy.facing = dirToPlayer;
+        const chases = distToPlayer < 480;
+        const targetSpeed =
+          enemy.kind === 'explosive_zombie'
+            ? enemy.fuseActive
+              ? 35
+              : 105
+            : 88;
+        if (chases) {
+          enemy.vx = dirToPlayer * targetSpeed;
+          enemy.walkCycle += dt * 9;
+          const frontX =
+            dirToPlayer > 0
+              ? Math.floor((enemy.x + enemy.width + 4) / TILE_SIZE)
+              : Math.floor((enemy.x - 4) / TILE_SIZE);
+          const feetTy = Math.floor((enemy.y + enemy.height - 2) / TILE_SIZE);
+          if (
+            enemy.onGround &&
+            this.isSolidAt(frontX, feetTy) &&
+            !this.isSolidAt(frontX, feetTy - 2)
+          ) {
+            enemy.vy = -340;
+            enemy.onGround = false;
+          }
+        } else {
+          enemy.vx *= 0.85;
+          enemy.walkCycle = 0;
+        }
+      }
+
+      enemy.vy = Math.min(600, enemy.vy + 1150 * dt);
+      this.moveWithCollision(enemy, dt);
+
+      // Colisión por contacto con el jugador (slimes y zombies normales)
+      if (
+        enemy.kind !== 'explosive_zombie' &&
+        this.player.invulnTimer <= 0 &&
+        enemy.x < this.player.x + this.player.width &&
+        enemy.x + enemy.width > this.player.x &&
+        enemy.y < this.player.y + this.player.height &&
+        enemy.y + enemy.height > this.player.y
+      ) {
+        this.player.hp = Math.max(0, this.player.hp - enemy.damage);
+        this.player.invulnTimer = 0.9;
+        const knockDir = pcx >= ecx ? 1 : -1;
+        this.player.vx = knockDir * 240;
+        this.player.vy = -240;
+        soundEngine.playHurt();
+        this.addFloatingText(pcx, this.player.y - 8, `-${enemy.damage}`, '#f87171');
+        this.emitHudSnapshot();
+
+        if (this.player.hp <= 0) {
+          this.onGameOver();
+          return;
+        }
+      }
+    }
+
+    if (explodedAny) {
+      this.cleanupDeadEnemies();
+    }
+
+    // Despawn enemigos muy lejanos
+    this.enemies = this.enemies.filter((e) => {
+      if (e.hp <= 0) return false;
+      const dist = Math.hypot(e.x - pcx, e.y - pcy);
+      return dist < 1100;
+    });
+  }
+
+  private trySpawnEnemy() {
+    const ptx = Math.floor(this.player.x / TILE_SIZE);
+    const isNight = this.getAmbientSkyLight() <= 7;
+    const offset = (Math.random() < 0.5 ? -1 : 1) * (12 + Math.floor(Math.random() * 16));
+    const tx = Math.max(4, Math.min(WORLD_WIDTH - 5, ptx + offset));
+
+    // Buscar una superficie o piso de cueva oscuro
+    const candidates: { y: number; cave: boolean }[] = [];
+    for (let y = 8; y < WORLD_HEIGHT - 4; y++) {
+      if (
+        this.getTile(tx, y) === TileId.AIR &&
+        this.getTile(tx, y - 1) === TileId.AIR &&
+        this.isSolidAt(tx, y + 1)
+      ) {
+        const light = this.lightGrid[y * WORLD_WIDTH + tx];
+        const hasWall = this.getWall(tx, y) !== WallId.NONE;
+        if (hasWall && light <= 5) {
+          candidates.push({ y, cave: true });
+        } else if (!hasWall && isNight) {
+          candidates.push({ y, cave: false });
+        }
+      }
+    }
+
+    if (candidates.length === 0) return;
+    const pick = candidates[Math.floor(Math.random() * candidates.length)];
+
+    const enemyRoll = Math.random();
+    let kind: EnemyKind = 'slime';
+    if (enemyRoll < 0.22) {
+      kind = 'explosive_zombie';
+    } else if (enemyRoll < 0.56) {
+      kind = 'zombie';
+    }
+
+    const variant: SlimeVariant = pick.cave
+      ? 'cave'
+      : Math.random() < 0.35
+      ? 'blue'
+      : 'green';
+
+    if (kind === 'slime') {
+      const stats =
+        variant === 'green'
+          ? { hp: 32, dmg: 10 }
+          : variant === 'blue'
+          ? { hp: 50, dmg: 15 }
+          : { hp: 72, dmg: 20 };
+
+      this.enemies.push({
+        id: this.nextEntityId++,
+        kind: 'slime',
+        variant,
+        x: tx * TILE_SIZE,
+        y: pick.y * TILE_SIZE,
+        vx: 0,
+        vy: 0,
+        width: 22,
+        height: 16,
+        hp: stats.hp,
+        maxHp: stats.hp,
+        damage: stats.dmg,
+        onGround: false,
+        jumpCooldown: 0.6 + Math.random(),
+        hitFlash: 0,
+        stunTimer: 0,
+        hitCooldown: 0,
+        lastHitSwingId: -1,
+        facing: 1,
+        walkCycle: 0,
+        fuseActive: false,
+        fuseTimer: 0,
+        fuseDuration: 0.75,
+      });
+    } else {
+      const isExplosive = kind === 'explosive_zombie';
+      const hp = isExplosive ? (pick.cave ? 52 : 42) : pick.cave ? 64 : 48;
+      const dmg = isExplosive ? 36 : pick.cave ? 18 : 14;
+      this.enemies.push({
+        id: this.nextEntityId++,
+        kind,
+        variant,
+        x: tx * TILE_SIZE,
+        y: pick.y * TILE_SIZE - 14,
+        vx: 0,
+        vy: 0,
+        width: 18,
+        height: 34,
+        hp,
+        maxHp: hp,
+        damage: dmg,
+        onGround: false,
+        jumpCooldown: 0,
+        hitFlash: 0,
+        stunTimer: 0,
+        hitCooldown: 0,
+        lastHitSwingId: -1,
+        facing: 1,
+        walkCycle: 0,
+        fuseActive: false,
+        fuseTimer: 0,
+        fuseDuration: 0.75,
+      });
+    }
+  }
+
+  private updateEffects(dt: number) {
+    this.particles = this.particles.filter((p) => {
+      p.life -= dt;
+      p.vy += 520 * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      return p.life > 0;
+    });
+
+    this.floatingTexts = this.floatingTexts.filter((ft) => {
+      ft.life -= dt;
+      ft.y += ft.vy * dt;
+      return ft.life > 0;
+    });
+  }
+
+  public emitHudSnapshot() {
+    const pty = Math.floor(this.player.y / TILE_SIZE);
+    const depthLabel =
+      pty < 42 ? 'Superficie' : pty < 72 ? 'Subsuelo' : 'Cavernas Profundas';
+    const chestSlots =
+      this.activeChestKey && this.chests[this.activeChestKey]
+        ? this.chests[this.activeChestKey].map((s) => ({ ...s }))
+        : null;
+
+    this.onHudUpdate({
+      hp: Math.ceil(this.player.hp),
+      maxHp: this.player.maxHp,
+      selectedSlot: this.selectedSlot,
+      inventory: this.inventory.map((s) => ({ ...s })),
+      timeOfDay: this.timeOfDay,
+      dayCount: this.dayCount,
+      depthLabel,
+      nearWorkbench: this.isNearWorkbench(),
+      nearFurnace: this.isNearFurnace(),
+      inventoryOpen: this.inventoryOpen,
+      activeChestKey: this.activeChestKey,
+      activeChestSlots: chestSlots,
+      foodCooldown: this.foodCooldown,
+      enemiesCount: this.enemies.length,
+      lastSavedAt: this.lastSavedAt,
+    });
+  }
+
+  public render(ctx: CanvasRenderingContext2D, width: number, height: number, nowSec: number) {
+    this.viewW = width;
+    this.viewH = height;
+    ctx.imageSmoothingEnabled = false;
+
+    // 1. Cielo dinámico según hora del día
+    this.renderSky(ctx, width, height);
+
+    const startTx = Math.max(0, Math.floor(this.camX / TILE_SIZE) - 1);
+    const endTx = Math.min(WORLD_WIDTH - 1, Math.ceil((this.camX + width) / TILE_SIZE) + 1);
+    const startTy = Math.max(0, Math.floor(this.camY / TILE_SIZE) - 1);
+    const endTy = Math.min(WORLD_HEIGHT - 1, Math.ceil((this.camY + height) / TILE_SIZE) + 1);
+
+    const shakeMag =
+      this.cameraShakeTimer > 0
+        ? this.cameraShakeIntensity * Math.min(1, this.cameraShakeTimer / 0.12)
+        : 0;
+    const shakeX = shakeMag > 0 ? (Math.random() * 2 - 1) * shakeMag : 0;
+    const shakeY = shakeMag > 0 ? (Math.random() * 2 - 1) * shakeMag : 0;
+
+    ctx.save();
+    ctx.translate(-Math.round(this.camX + shakeX), -Math.round(this.camY + shakeY));
+
+    // 2. Paredes de fondo + Bloques + Iluminación por tile
+    for (let ty = startTy; ty <= endTy; ty++) {
+      for (let tx = startTx; tx <= endTx; tx++) {
+        const idx = ty * WORLD_WIDTH + tx;
+        const wall = this.walls[idx] as WallId;
+        const tile = this.tiles[idx] as TileId;
+        const light = this.lightGrid[idx];
+        const px = tx * TILE_SIZE;
+        const py = ty * TILE_SIZE;
+
+        if (wall !== WallId.NONE && (tile === TileId.AIR || TILE_DEFS[tile].transparent)) {
+          ctx.drawImage(this.atlas.walls[wall], px, py);
+        }
+
+        if (tile !== TileId.AIR) {
+          const pulse = this.blockPulses.find((b) => b.tx === tx && b.ty === ty);
+          if (pulse) {
+            const pRatio = pulse.timer / Math.max(0.01, pulse.maxTimer);
+            const blockShakeX = Math.sin(pRatio * Math.PI * 4) * 1.8 * pRatio;
+            const scale = 1 + 0.06 * Math.sin(pRatio * Math.PI);
+            ctx.save();
+            ctx.translate(px + TILE_SIZE / 2 + blockShakeX, py + TILE_SIZE / 2);
+            ctx.scale(scale, scale);
+            ctx.drawImage(this.atlas.tiles[tile], -TILE_SIZE / 2, -TILE_SIZE / 2);
+            ctx.restore();
+          } else {
+            ctx.drawImage(this.atlas.tiles[tile], px, py);
+          }
+
+          // Halo cálido de antorcha y horno
+          if (tile === TileId.TORCH || tile === TileId.FURNACE) {
+            const flicker = 0.85 + Math.sin(nowSec * 12 + tx * 3) * 0.15;
+            const radius = tile === TileId.TORCH ? 64 * flicker : 52 * flicker;
+            const grad = ctx.createRadialGradient(px + 12, py + 10, 2, px + 12, py + 12, radius);
+            grad.addColorStop(0, 'rgba(255, 190, 80, 0.35)');
+            grad.addColorStop(1, 'rgba(255, 140, 30, 0)');
+            ctx.fillStyle = grad;
+            ctx.fillRect(px - 56, py - 56, 136, 136);
+          }
+        }
+
+        // Aplicar sombra por propagación de luz si hay pared o bloque
+        if (tile !== TileId.AIR || wall !== WallId.NONE) {
+          if (light < 15) {
+            const darkness = Math.min(0.94, 1 - light / 15);
+            ctx.fillStyle = `rgba(6, 9, 18, ${darkness.toFixed(2)})`;
+            ctx.fillRect(px, py, TILE_SIZE, TILE_SIZE);
+          }
+        }
+      }
+    }
+
+    // 3. Progreso de minería (grietas sobre tile)
+    if (this.miningProgress > 0 && this.miningTileX >= 0 && this.miningTileY >= 0) {
+      const ratio = Math.min(0.99, this.miningProgress / Math.max(0.01, this.miningMax));
+      const stage = Math.min(3, Math.floor(ratio * 4));
+      ctx.drawImage(
+        this.atlas.crackStages[stage],
+        this.miningTileX * TILE_SIZE,
+        this.miningTileY * TILE_SIZE
+      );
+    }
+
+    // 4. Cursor inteligente de tile objetivo (con snap visual si está asistiendo)
+    if (!this.inventoryOpen) {
+      const activeSlot = this.inventory[this.selectedSlot];
+      const activeDef = activeSlot.itemId ? ITEM_DEFS[activeSlot.itemId] : null;
+      const isHoldingPlaceable = activeDef?.placesTile !== undefined;
+      const target = isHoldingPlaceable
+        ? { ...this.getTargetTile(), snapped: false }
+        : this.getSmartMiningTarget();
+
+      const { tx, ty, inReach, snapped } = target;
+      if (tx >= 0 && tx < WORLD_WIDTH && ty >= 0 && ty < WORLD_HEIGHT) {
+        const rx = tx * TILE_SIZE;
+        const ry = ty * TILE_SIZE;
+        ctx.strokeStyle = inReach
+          ? snapped
+            ? 'rgba(56, 189, 248, 0.95)'
+            : 'rgba(250, 204, 21, 0.9)'
+          : 'rgba(148, 163, 184, 0.35)';
+        ctx.lineWidth = inReach ? 2 : 1;
+        ctx.strokeRect(rx + 1, ry + 1, TILE_SIZE - 2, TILE_SIZE - 2);
+      }
+    }
+
+    // 5. Ítems tirados en el mundo
+    for (const drop of this.droppedItems) {
+      const bob = Math.sin(nowSec * 5 + drop.id) * 2;
+      const sprite = this.atlas.items[drop.itemId];
+      if (sprite) {
+        ctx.drawImage(sprite, Math.round(drop.x - 2), Math.round(drop.y - 2 + bob), 18, 18);
+      }
+    }
+
+    // 6. Fauna pasiva (Vacas, Cerdos, Gallinas)
+    for (const animal of this.animals) {
+      const sprite = this.atlas.animals[animal.kind];
+      const hop = animal.walkCycle > 0 ? Math.abs(Math.sin(animal.walkCycle)) * 2 : 0;
+      const sprW = sprite.width;
+      const sprH = sprite.height;
+
+      ctx.save();
+      ctx.translate(animal.x + animal.width / 2, animal.y + animal.height - hop);
+      ctx.scale(animal.facing, 1);
+      if (animal.hitFlash > 0) {
+        ctx.filter = 'brightness(0) invert(1)';
+      }
+      ctx.drawImage(sprite, -sprW / 2, -sprH, sprW, sprH);
+      ctx.restore();
+
+      if (animal.hp < animal.maxHp) {
+        const barW = 22;
+        const pct = Math.max(0, animal.hp / animal.maxHp);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+        ctx.fillRect(animal.x + animal.width / 2 - barW / 2 - 1, animal.y - 8, barW + 2, 4);
+        ctx.fillStyle = '#4ade80';
+        ctx.fillRect(animal.x + animal.width / 2 - barW / 2, animal.y - 7, barW * pct, 2);
+      }
+    }
+
+    // 7. Enemigos (Slimes, Zombies, Zombies Explosivos) con barra de vida y mecha visual
+    for (const enemy of this.enemies) {
+      if (enemy.kind === 'slime') {
+        const sprite = this.atlas.slimes[enemy.variant];
+        const stretchY = enemy.onGround ? 1 : 1.12;
+        const stretchX = enemy.onGround ? 1 : 0.92;
+        ctx.save();
+        ctx.translate(enemy.x + enemy.width / 2, enemy.y + enemy.height);
+        ctx.scale(enemy.facing * stretchX, stretchY);
+        if (enemy.hitFlash > 0) {
+          ctx.filter = 'brightness(0) invert(1)';
+        }
+        ctx.drawImage(sprite, -12, -18, 24, 18);
+        ctx.restore();
+      } else {
+        const isExplosive = enemy.kind === 'explosive_zombie';
+        const sprite = isExplosive ? this.atlas.zombies.explosive : this.atlas.zombies.normal;
+        const bob = enemy.walkCycle > 0 ? Math.abs(Math.sin(enemy.walkCycle)) * 2 : 0;
+        let swell = 1;
+        let fuseFlash = false;
+        if (isExplosive && enemy.fuseActive) {
+          const fuseProgress = 1 - Math.max(0, enemy.fuseTimer) / Math.max(0.01, enemy.fuseDuration);
+          swell = 1 + fuseProgress * 0.24;
+          fuseFlash = Math.floor(nowSec * (12 + fuseProgress * 18)) % 2 === 0;
+
+          // Anillo visual de advertencia de detonación
+          ctx.save();
+          ctx.strokeStyle = `rgba(251, 146, 60, ${(0.35 + fuseProgress * 0.55).toFixed(2)})`;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.arc(
+            enemy.x + enemy.width / 2,
+            enemy.y + enemy.height / 2,
+            24 + fuseProgress * 54,
+            0,
+            Math.PI * 2
+          );
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        ctx.save();
+        ctx.translate(enemy.x + enemy.width / 2, enemy.y + enemy.height - bob);
+        ctx.scale(enemy.facing * swell, swell);
+        if (enemy.hitFlash > 0 || fuseFlash) {
+          ctx.filter = 'brightness(0) invert(1)';
+        }
+        ctx.drawImage(sprite, -10, -36, 20, 36);
+        ctx.restore();
+      }
+
+      if (enemy.hp < enemy.maxHp) {
+        const barW = 24;
+        const pct = Math.max(0, enemy.hp / enemy.maxHp);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+        ctx.fillRect(enemy.x + enemy.width / 2 - barW / 2 - 1, enemy.y - 8, barW + 2, 4);
+        ctx.fillStyle = '#ef4444';
+        ctx.fillRect(enemy.x + enemy.width / 2 - barW / 2, enemy.y - 7, barW * pct, 2);
+      }
+    }
+
+    // 7. Estela visual del arco de combate y jugador
+    this.renderMeleeSweepVfx(ctx);
+    this.renderPlayer(ctx);
+
+    // 8. Partículas y textos flotantes
+    for (const p of this.particles) {
+      ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
+      ctx.fillStyle = p.color;
+      ctx.fillRect(Math.round(p.x), Math.round(p.y), p.size, p.size);
+    }
+    ctx.globalAlpha = 1;
+
+    ctx.font = 'bold 12px "JetBrains Mono", monospace';
+    ctx.textAlign = 'center';
+    for (const ft of this.floatingTexts) {
+      ctx.globalAlpha = Math.max(0, ft.life / ft.maxLife);
+      ctx.fillStyle = '#0f172a';
+      ctx.fillText(ft.text, Math.round(ft.x) + 1, Math.round(ft.y) + 1);
+      ctx.fillStyle = ft.color;
+      ctx.fillText(ft.text, Math.round(ft.x), Math.round(ft.y));
+    }
+    ctx.globalAlpha = 1;
+
+    ctx.restore();
+  }
+
+  private renderMeleeSweepVfx(ctx: CanvasRenderingContext2D) {
+    if (!this.activeSwingIsMelee || this.player.swingTimer <= 0) return;
+    const p = this.player;
+    const progress = 1 - p.swingTimer / Math.max(0.01, p.swingDuration);
+    const alpha = Math.max(0, (1 - progress) * 0.55);
+
+    const pcx = Math.round(p.x + p.width / 2);
+    const pcy = Math.round(p.y + p.height / 2);
+    const halfArc = p.swingArcRad / 2;
+    const startAngle = p.swingAimAngle - halfArc;
+    const endAngle = p.swingAimAngle + halfArc;
+    const r = p.swingRangePx * (0.88 + progress * 0.12);
+
+    ctx.save();
+    // Relleno sutil del arco de barrido
+    ctx.beginPath();
+    ctx.moveTo(pcx, pcy);
+    ctx.arc(pcx, pcy, r, startAngle, endAngle);
+    ctx.closePath();
+    ctx.fillStyle = `rgba(254, 240, 138, ${(alpha * 0.28).toFixed(3)})`;
+    ctx.fill();
+
+    // Borde exterior luminoso del filo
+    ctx.beginPath();
+    ctx.arc(pcx, pcy, r - 2, startAngle, endAngle);
+    ctx.strokeStyle = `rgba(255, 251, 235, ${alpha.toFixed(3)})`;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private renderPlayer(ctx: CanvasRenderingContext2D) {
+    const p = this.player;
+    if (p.invulnTimer > 0 && Math.floor(p.invulnTimer * 18) % 2 === 0) {
+      ctx.globalAlpha = 0.55;
+    }
+
+    let sprite = this.atlas.playerIdle;
+    if (!p.onGround) {
+      sprite = this.atlas.playerJump;
+    } else if (Math.abs(p.vx) > 20) {
+      sprite = Math.floor(p.walkCycle) % 2 === 0 ? this.atlas.playerWalkA : this.atlas.playerWalkB;
+    }
+
+    const centerX = Math.round(p.x + p.width / 2);
+    const centerY = Math.round(p.y + p.height / 2);
+
+    ctx.save();
+    ctx.translate(centerX, centerY);
+    ctx.scale(p.facing, 1);
+    ctx.drawImage(sprite, -10, -18, 20, 36);
+    ctx.restore();
+
+    // Dibujar ítem equipado al golpear (orientado al cursor) o en reposo
+    const activeSlot = this.inventory[this.selectedSlot];
+    if (activeSlot.itemId) {
+      const itemSprite = this.atlas.items[activeSlot.itemId];
+      if (itemSprite) {
+        if (p.swingTimer > 0) {
+          const t = 1 - p.swingTimer / Math.max(0.01, p.swingDuration);
+          const halfArc = this.activeSwingIsMelee ? p.swingArcRad * 0.45 : 1.05;
+          const dirSign = Math.cos(p.swingAimAngle) >= 0 ? 1 : -1;
+          const worldAngle = p.swingAimAngle + dirSign * (-halfArc + t * halfArc * 2);
+
+          ctx.save();
+          ctx.translate(centerX, centerY + 1);
+          ctx.rotate(worldAngle + Math.PI / 4);
+          ctx.drawImage(itemSprite, 4, -22, 20, 20);
+          ctx.restore();
+        } else {
+          ctx.save();
+          ctx.translate(centerX, centerY);
+          ctx.scale(p.facing, 1);
+          ctx.drawImage(itemSprite, 3, -4, 14, 14);
+          ctx.restore();
+        }
+      }
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  private renderSky(ctx: CanvasRenderingContext2D, width: number, height: number) {
+    // Factor diurno 0 (medianoche) .. 1 (mediodía)
+    const sunWave = Math.sin((this.timeOfDay - 0.25) * Math.PI * 2);
+    const dayFactor = Math.max(0, Math.min(1, (sunWave + 0.3) / 1.1));
+    const duskFactor = Math.max(0, 1 - Math.abs(sunWave) * 3.5);
+
+    const lerp = (a: number, b: number, t: number) => Math.round(a + (b - a) * t);
+    const topR = lerp(11, 56, dayFactor) + lerp(0, 45, duskFactor);
+    const topG = lerp(16, 142, dayFactor) + lerp(0, 10, duskFactor);
+    const topB = lerp(38, 224, dayFactor);
+
+    const botR = lerp(22, 145, dayFactor) + lerp(0, 85, duskFactor);
+    const botG = lerp(28, 205, dayFactor) + lerp(0, 35, duskFactor);
+    const botB = lerp(58, 245, dayFactor);
+
+    const grad = ctx.createLinearGradient(0, 0, 0, height);
+    grad.addColorStop(0, `rgb(${Math.min(255, topR)}, ${Math.min(255, topG)}, ${Math.min(255, topB)})`);
+    grad.addColorStop(1, `rgb(${Math.min(255, botR)}, ${Math.min(255, botG)}, ${Math.min(255, botB)})`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, width, height);
+
+    // Estrellas de noche
+    if (dayFactor < 0.45) {
+      const starAlpha = (0.45 - dayFactor) * 2;
+      ctx.fillStyle = `rgba(241, 245, 249, ${Math.min(0.9, starAlpha).toFixed(2)})`;
+      for (let i = 0; i < 45; i++) {
+        const sx = ((i * 197 + 31) % width);
+        const sy = ((i * 89 + 17) % Math.max(100, height * 0.55));
+        ctx.fillRect(sx, sy, i % 3 === 0 ? 2 : 1, i % 3 === 0 ? 2 : 1);
+      }
+    }
+
+    // Sol o Luna en arco celeste
+    const angle = (this.timeOfDay - 0.25) * Math.PI * 2;
+    const isDay = Math.sin(angle) >= 0;
+    const bodyAngle = isDay ? angle : angle + Math.PI;
+    const cx = width * 0.5 - Math.cos(bodyAngle) * (width * 0.42);
+    const cy = height * 0.72 - Math.sin(bodyAngle) * (height * 0.58);
+
+    if (cy < height * 0.85) {
+      if (isDay) {
+        ctx.fillStyle = 'rgba(253, 224, 71, 0.22)';
+        ctx.beginPath();
+        ctx.arc(cx, cy, 34, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#fde047';
+        ctx.beginPath();
+        ctx.arc(cx, cy, 20, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.fillStyle = '#e2e8f0';
+        ctx.beginPath();
+        ctx.arc(cx, cy, 16, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#cbd5e1';
+        ctx.beginPath();
+        ctx.arc(cx - 4, cy - 3, 4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+  }
+}
