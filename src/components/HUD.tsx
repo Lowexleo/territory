@@ -3,10 +3,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
-  ArrowLeft,
-  ArrowRight,
   ArrowUp,
   Backpack,
+  ChevronLeft,
+  ChevronRight,
+  Eye,
+  EyeOff,
   Flame,
   Gamepad2,
   Hammer,
@@ -16,6 +18,7 @@ import {
   Pickaxe,
   RotateCcw,
   Save,
+  Shield,
   Sun,
   Swords,
   Utensils,
@@ -28,6 +31,7 @@ import { soundEngine } from '../game/audio';
 import { GameEngine } from '../game/engine';
 import { getSpriteAtlas } from '../game/sprites';
 import {
+  ArmorSlotType,
   CRAFTING_RECIPES,
   HOTBAR_SIZE,
   HudSnapshot,
@@ -38,12 +42,22 @@ import {
 interface HUDProps {
   engine: GameEngine | null;
   hud: HudSnapshot;
+  reducedHorror: boolean;
+  onToggleReducedHorror: () => void;
 }
 
 interface SlotSelection {
   source: 'inv' | 'chest';
   index: number;
 }
+
+const ARMOR_SLOT_META: Array<{ key: ArmorSlotType; label: string }> = [
+  { key: 'helmet', label: 'Casco' },
+  { key: 'chestplate', label: 'Pechera' },
+  { key: 'boots', label: 'Botas' },
+];
+
+const JOYSTICK_MAX_RADIUS = 38;
 
 function formatClock(timeOfDay: number): string {
   const totalMinutes = Math.floor(timeOfDay * 24 * 60);
@@ -62,20 +76,26 @@ function detectTouchDevice(): boolean {
   );
 }
 
-export const HUD: React.FC<HUDProps> = ({ engine, hud }) => {
+export const HUD: React.FC<HUDProps> = ({
+  engine,
+  hud,
+  reducedHorror,
+  onToggleReducedHorror,
+}) => {
   const [selectedSlotRef, setSelectedSlotRef] = useState<SlotSelection | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState(false);
   const [muted, setMuted] = useState(soundEngine.muted);
   const [touchEnabled, setTouchEnabled] = useState<boolean>(() => detectTouchDevice());
 
-  // Estado visual de botones táctiles multi-touch
-  const [moveVisualDir, setMoveVisualDir] = useState<-1 | 0 | 1>(0);
+  // Estado visual de joystick circular y botones táctiles multi-touch
+  const [joystickKnob, setJoystickKnob] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+  const [joystickDir, setJoystickDir] = useState<-1 | 0 | 1>(0);
   const [jumpPressed, setJumpPressed] = useState(false);
   const [primaryPressed, setPrimaryPressed] = useState(false);
   const [secondaryPressed, setSecondaryPressed] = useState(false);
 
-  const dpadRef = useRef<HTMLDivElement | null>(null);
+  const joystickRef = useRef<HTMLDivElement | null>(null);
   const movePointerIdRef = useRef<number | null>(null);
   const jumpPointerIdRef = useRef<number | null>(null);
   const primaryPointerIdRef = useRef<number | null>(null);
@@ -91,12 +111,14 @@ export const HUD: React.FC<HUDProps> = ({ engine, hud }) => {
       jumpPointerIdRef.current = null;
       primaryPointerIdRef.current = null;
       secondaryPointerIdRef.current = null;
-      setMoveVisualDir(0);
+      setJoystickKnob({ x: 0, y: 0 });
+      setJoystickDir(0);
+      engine?.setTouchMoveAxis(0);
       setJumpPressed(false);
       setPrimaryPressed(false);
       setSecondaryPressed(false);
     }
-  }, [hud.inventoryOpen]);
+  }, [hud.inventoryOpen, engine]);
 
   const atlas = useMemo(() => {
     if (typeof document === 'undefined') return null;
@@ -201,28 +223,43 @@ export const HUD: React.FC<HUDProps> = ({ engine, hud }) => {
       return;
     }
     if (source === 'inv') {
-      engine.consumeFoodItem(idx);
+      const slot = hud.inventory[idx];
+      const def = slot?.itemId ? ITEM_DEFS[slot.itemId] : null;
+      if (def?.category === 'armor') {
+        engine.equipArmorFromInventory(idx);
+        setSelectedSlotRef(null);
+      } else {
+        engine.consumeFoodItem(idx);
+      }
     }
   };
 
-  // Lógica del Pad Izquierdo con deslizamiento fluido entre Izquierda y Derecha
-  const computeDpadDirection = (clientX: number, clientY: number): -1 | 0 | 1 => {
-    const pad = dpadRef.current;
-    if (!pad) return 0;
+  // Joystick circular táctil con zona muerta horizontal del 15%
+  const updateJoystickFromPointer = (clientX: number, clientY: number) => {
+    const pad = joystickRef.current;
+    if (!pad) return;
     const rect = pad.getBoundingClientRect();
-    const margin = 26;
-    if (
-      clientX < rect.left - margin ||
-      clientX > rect.right + margin ||
-      clientY < rect.top - margin ||
-      clientY > rect.bottom + margin
-    ) {
-      return 0;
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const dx = clientX - cx;
+    const dy = clientY - cy;
+    const dist = Math.hypot(dx, dy);
+
+    let clampedX = dx;
+    let clampedY = dy;
+    if (dist > JOYSTICK_MAX_RADIUS) {
+      const scale = JOYSTICK_MAX_RADIUS / dist;
+      clampedX = dx * scale;
+      clampedY = dy * scale;
     }
-    return clientX < rect.left + rect.width / 2 ? -1 : 1;
+
+    const axisX = clampedX / JOYSTICK_MAX_RADIUS;
+    setJoystickKnob({ x: clampedX, y: clampedY });
+    setJoystickDir(Math.abs(axisX) < 0.15 ? 0 : axisX > 0 ? 1 : -1);
+    engine?.setTouchMoveAxis(axisX);
   };
 
-  const handleDpadPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+  const handleJoystickPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     e.stopPropagation();
     movePointerIdRef.current = e.pointerId;
@@ -231,24 +268,21 @@ export const HUD: React.FC<HUDProps> = ({ engine, hud }) => {
     } catch {
       // Ignorar si no soporta captura
     }
-    const dir = computeDpadDirection(e.clientX, e.clientY);
-    setMoveVisualDir(dir);
-    engine?.setTouchMove(dir);
+    updateJoystickFromPointer(e.clientX, e.clientY);
   };
 
-  const handleDpadPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+  const handleJoystickPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (movePointerIdRef.current !== e.pointerId) return;
     e.preventDefault();
-    const dir = computeDpadDirection(e.clientX, e.clientY);
-    setMoveVisualDir(dir);
-    engine?.setTouchMove(dir);
+    updateJoystickFromPointer(e.clientX, e.clientY);
   };
 
-  const handleDpadPointerRelease = (e: React.PointerEvent<HTMLDivElement>) => {
+  const handleJoystickPointerRelease = (e: React.PointerEvent<HTMLDivElement>) => {
     if (movePointerIdRef.current !== e.pointerId) return;
     movePointerIdRef.current = null;
-    setMoveVisualDir(0);
-    engine?.setTouchMove(0);
+    setJoystickKnob({ x: 0, y: 0 });
+    setJoystickDir(0);
+    engine?.setTouchMoveAxis(0);
   };
 
   // Botón táctil Saltar
@@ -424,6 +458,11 @@ export const HUD: React.FC<HUDProps> = ({ engine, hud }) => {
 
             <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] sm:text-xs text-slate-400">
               <span>{hud.depthLabel}</span>
+              <span aria-hidden="true">·</span>
+              <span className="inline-flex items-center gap-1 text-sky-300 font-mono-tabular">
+                <Shield className="w-3 h-3 shrink-0" />
+                Def: {hud.defense}
+              </span>
               {hud.nearWorkbench && (
                 <>
                   <span aria-hidden="true">·</span>
@@ -505,6 +544,30 @@ export const HUD: React.FC<HUDProps> = ({ engine, hud }) => {
               <RotateCcw className="w-4 h-4 shrink-0" />
               <span className="hidden md:inline">
                 {confirmReset ? 'Confirmar reinicio' : 'Nuevo Mundo'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onToggleReducedHorror}
+              title={
+                reducedHorror
+                  ? 'Modo Terror Suave activado (clic para intensidad normal)'
+                  : 'Screamer intenso activado (clic para modo Terror Suave)'
+              }
+              className={`flex items-center gap-1.5 px-2.5 py-2 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                reducedHorror
+                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/60'
+                  : 'bg-slate-900/90 text-rose-300 border-slate-700/80 hover:bg-slate-800'
+              }`}
+            >
+              {reducedHorror ? (
+                <EyeOff className="w-4 h-4 shrink-0" />
+              ) : (
+                <Eye className="w-4 h-4 shrink-0" />
+              )}
+              <span className="hidden lg:inline">
+                {reducedHorror ? 'Terror: Suave' : 'Terror: Normal'}
               </span>
             </button>
 
@@ -613,7 +676,62 @@ export const HUD: React.FC<HUDProps> = ({ engine, hud }) => {
                 })}
               </div>
 
-              {/* Detalle del slot seleccionado o activo + acción rápida de comida */}
+              {/* Ranuras de Armadura Equipable */}
+              <div className="mb-3 p-2.5 rounded-lg bg-slate-950/65 border border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  {ARMOR_SLOT_META.map(({ key, label }) => {
+                    const equippedId = hud.armor[key];
+                    const equippedDef = equippedId ? ITEM_DEFS[equippedId] : null;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => {
+                          const invIdx =
+                            selectedSlotRef?.source === 'inv' ? selectedSlotRef.index : null;
+                          engine?.handleArmorSlotClick(key, invIdx);
+                          setSelectedSlotRef(null);
+                        }}
+                        title={
+                          equippedDef
+                            ? `${equippedDef.name} (+${equippedDef.defense ?? 0} Def) · Clic para quitar`
+                            : `Ranura de ${label} vacía`
+                        }
+                        className={`relative w-12 h-12 rounded-lg border flex flex-col items-center justify-center transition-colors cursor-pointer ${
+                          equippedId
+                            ? 'border-sky-500/70 bg-slate-800/90 hover:border-sky-400'
+                            : 'border-slate-700/80 bg-slate-900/70 hover:border-slate-500'
+                        }`}
+                      >
+                        {equippedId && atlas ? (
+                          <img
+                            src={atlas.itemDataUrls[equippedId]}
+                            alt={equippedDef?.name ?? label}
+                            className="w-6 h-6 pixelated pointer-events-none"
+                          />
+                        ) : (
+                          <Shield className="w-4 h-4 text-slate-600 pointer-events-none" />
+                        )}
+                        <span className="text-[9px] text-slate-400 leading-none mt-0.5">
+                          {label}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="text-right">
+                  <div className="inline-flex items-center gap-1 text-xs font-semibold text-sky-300 font-mono-tabular">
+                    <Shield className="w-3.5 h-3.5 shrink-0" />
+                    <span>Defensa: {hud.defense}</span>
+                  </div>
+                  <p className="text-[11px] text-slate-400 font-mono-tabular">
+                    Mitigación: -{Math.round(hud.defense * 0.6)} daño
+                  </p>
+                </div>
+              </div>
+
+              {/* Detalle del slot seleccionado o activo + acción rápida de comida/armadura */}
               <div className="mt-3 p-3 rounded-lg bg-slate-950/70 border border-slate-800 min-h-[60px] flex items-center justify-between gap-3">
                 {!inspectedDef ? (
                   <p className="text-xs text-slate-500">
@@ -648,6 +766,22 @@ export const HUD: React.FC<HUDProps> = ({ engine, hud }) => {
                         >
                           <Utensils className="w-3.5 h-3.5 shrink-0" />
                           <span>Consumir (+{inspectedDef.healAmount} HP)</span>
+                        </button>
+                      )}
+                    {inspectedDef.category === 'armor' &&
+                      inspectedSlot.invIndex !== null && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (inspectedSlot.invIndex !== null) {
+                              engine?.equipArmorFromInventory(inspectedSlot.invIndex);
+                              setSelectedSlotRef(null);
+                            }
+                          }}
+                          className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap shrink-0 bg-sky-500 text-slate-950 hover:bg-sky-400 transition-colors cursor-pointer"
+                        >
+                          <Shield className="w-3.5 h-3.5 shrink-0" />
+                          <span>Equipar (+{inspectedDef.defense ?? 0} Def)</span>
                         </button>
                       )}
                   </>
@@ -828,41 +962,50 @@ export const HUD: React.FC<HUDProps> = ({ engine, hud }) => {
         </div>
       )}
 
-      {/* Zona inferior: Controles Táctiles Multi-Touch (móvil) o Hotbar estándar (escritorio) */}
+      {/* Zona inferior: Joystick Circular Multi-Touch (móvil) o Hotbar estándar (escritorio) */}
       {touchEnabled && !hud.inventoryOpen ? (
         <div className="flex items-end justify-between gap-2 pb-1">
-          {/* Pad Izquierdo: Movimiento horizontal con deslizamiento fluido entre botones */}
+          {/* Joystick Circular Virtual (esquina inferior izquierda) */}
           <div
-            ref={dpadRef}
-            onPointerDown={handleDpadPointerDown}
-            onPointerMove={handleDpadPointerMove}
-            onPointerUp={handleDpadPointerRelease}
-            onPointerCancel={handleDpadPointerRelease}
-            onLostPointerCapture={handleDpadPointerRelease}
+            ref={joystickRef}
+            onPointerDown={handleJoystickPointerDown}
+            onPointerMove={handleJoystickPointerMove}
+            onPointerUp={handleJoystickPointerRelease}
+            onPointerCancel={handleJoystickPointerRelease}
+            onLostPointerCapture={handleJoystickPointerRelease}
             onContextMenu={(e) => e.preventDefault()}
-            className="pointer-events-auto touch-control flex items-center gap-2 p-1.5 rounded-2xl bg-slate-950/45 border border-slate-700/60 backdrop-blur-sm"
+            role="slider"
+            aria-label="Joystick de movimiento"
+            aria-valuemin={-100}
+            aria-valuemax={100}
+            aria-valuenow={Math.round((joystickKnob.x / JOYSTICK_MAX_RADIUS) * 100)}
+            className="pointer-events-auto touch-control relative w-28 h-28 sm:w-32 sm:h-32 rounded-full bg-slate-950/50 border-2 border-slate-600/75 backdrop-blur-sm flex items-center justify-center shadow-xl"
           >
-            <div
-              aria-label="Mover a la izquierda"
-              className={`w-16 h-16 sm:w-[72px] sm:h-[72px] rounded-xl border-2 flex items-center justify-center transition-colors ${
-                moveVisualDir === -1
-                  ? 'bg-amber-500/80 border-amber-300 text-slate-950 shadow-lg'
-                  : 'bg-slate-900/80 border-slate-600/80 text-slate-100'
-              }`}
-            >
-              <ArrowLeft className="w-7 h-7 pointer-events-none" />
-            </div>
+            {/* Guía de zona muerta (15%) */}
+            <div className="w-5 h-5 rounded-full border border-slate-500/35 pointer-events-none" />
 
-            <div
-              aria-label="Mover a la derecha"
-              className={`w-16 h-16 sm:w-[72px] sm:h-[72px] rounded-xl border-2 flex items-center justify-center transition-colors ${
-                moveVisualDir === 1
-                  ? 'bg-amber-500/80 border-amber-300 text-slate-950 shadow-lg'
-                  : 'bg-slate-900/80 border-slate-600/80 text-slate-100'
+            <ChevronLeft
+              className={`absolute left-2 w-4 h-4 pointer-events-none transition-colors ${
+                joystickDir === -1 ? 'text-amber-300' : 'text-slate-500/80'
               }`}
-            >
-              <ArrowRight className="w-7 h-7 pointer-events-none" />
-            </div>
+            />
+            <ChevronRight
+              className={`absolute right-2 w-4 h-4 pointer-events-none transition-colors ${
+                joystickDir === 1 ? 'text-amber-300' : 'text-slate-500/80'
+              }`}
+            />
+
+            {/* Perilla interior móvil */}
+            <div
+              style={{
+                transform: `translate3d(${joystickKnob.x}px, ${joystickKnob.y}px, 0)`,
+              }}
+              className={`w-12 h-12 rounded-full border-2 pointer-events-none shadow-lg transition-colors ${
+                joystickDir !== 0
+                  ? 'bg-amber-400/90 border-amber-200'
+                  : 'bg-slate-800/90 border-slate-400/80'
+              }`}
+            />
           </div>
 
           {/* Botones de Acción Derecha: Usar/Colocar, Atacar/Minar y Saltar */}

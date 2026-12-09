@@ -1,4 +1,15 @@
-import { AnimalKind, ItemId, SlimeVariant, TILE_SIZE, TileId, WallId } from './types';
+import {
+  AnimalKind,
+  ArmorMaterial,
+  ArmorSlotType,
+  HorrorEnemyKind,
+  ITEM_DEFS,
+  ItemId,
+  SlimeVariant,
+  TILE_SIZE,
+  TileId,
+  WallId,
+} from './types';
 
 function createOffscreenCanvas(w: number, h: number): HTMLCanvasElement {
   const c = document.createElement('canvas');
@@ -42,6 +53,10 @@ export interface SpriteAtlas {
     normal: HTMLCanvasElement;
     explosive: HTMLCanvasElement;
   };
+  horrors: Record<HorrorEnemyKind, HTMLCanvasElement>;
+  colossalSword: HTMLCanvasElement;
+  screamerPortraits: Record<HorrorEnemyKind, HTMLCanvasElement>;
+  armorOverlays: Record<ArmorMaterial, Record<ArmorSlotType, HTMLCanvasElement>>;
   animals: Record<AnimalKind, HTMLCanvasElement>;
   playerIdle: HTMLCanvasElement;
   playerWalkA: HTMLCanvasElement;
@@ -720,6 +735,66 @@ function generateItemSprite(itemId: ItemId, tiles: Record<TileId, HTMLCanvasElem
     return canvas;
   }
 
+  const def = ITEM_DEFS[itemId];
+  if (def.category === 'armor' && def.armorSlot && def.armorMaterial) {
+    const palMap: Record<ArmorMaterial, { M: string; H: string; D: string }> = {
+      wood: { M: '#a16207', H: '#ca8a04', D: '#713f12' },
+      leather: { M: '#9a3412', H: '#c2410c', D: '#7c2d12' },
+      iron: { M: '#cbd5e1', H: '#f8fafc', D: '#64748b' },
+      gold: { M: '#eab308', H: '#fef08a', D: '#a16207' },
+    };
+    const pal = palMap[def.armorMaterial];
+
+    if (def.armorSlot === 'helmet') {
+      drawMatrix(
+        ctx,
+        [
+          '..HHHHHH..',
+          '.HHMMMMMM.',
+          '.MMDDDDMM.',
+          '.MM....MM.',
+          '.DD....DD.',
+        ],
+        pal,
+        scale,
+        2,
+        6
+      );
+    } else if (def.armorSlot === 'chestplate') {
+      drawMatrix(
+        ctx,
+        [
+          '.HH....HH.',
+          'HHMMMMMMHH',
+          'MMDDDDDDMM',
+          '.MMMMMMMM.',
+          '.MMDDDDMM.',
+          '..DDDDDD..',
+        ],
+        pal,
+        scale,
+        2,
+        5
+      );
+    } else {
+      drawMatrix(
+        ctx,
+        [
+          '.MM....MM.',
+          '.MM....MM.',
+          '.DD....DD.',
+          'HHDD..HHDD',
+          'DDDD..DDDD',
+        ],
+        pal,
+        scale,
+        2,
+        6
+      );
+    }
+    return canvas;
+  }
+
   return canvas;
 }
 
@@ -981,6 +1056,237 @@ function generateCrackStages(): HTMLCanvasElement[] {
   return stages;
 }
 
+function generateArmorOverlay(material: ArmorMaterial, slot: ArmorSlotType): HTMLCanvasElement {
+  const canvas = createOffscreenCanvas(20, 36);
+  const ctx = canvas.getContext('2d')!;
+  const palMap: Record<ArmorMaterial, { M: string; H: string; D: string }> = {
+    wood: { M: '#a16207', H: '#ca8a04', D: '#713f12' },
+    leather: { M: '#9a3412', H: '#c2410c', D: '#7c2d12' },
+    iron: { M: '#cbd5e1', H: '#f8fafc', D: '#64748b' },
+    gold: { M: '#eab308', H: '#fef08a', D: '#a16207' },
+  };
+  const pal = palMap[material];
+
+  if (slot === 'helmet') {
+    drawMatrix(
+      ctx,
+      [
+        '..HHHHHH..',
+        '.HHMMMMMM.',
+        '.MMDDDDMM.',
+        '.MM.......',
+      ],
+      pal,
+      2,
+      0,
+      2
+    );
+  } else if (slot === 'chestplate') {
+    drawMatrix(
+      ctx,
+      [
+        '..HHHHHH..',
+        '.HHMMMMMM.',
+        '.MMDDDDMM.',
+        '.DDMMMMDD.',
+      ],
+      pal,
+      2,
+      0,
+      14
+    );
+  } else {
+    drawMatrix(
+      ctx,
+      [
+        '..MM..MM..',
+        '..HH..HH..',
+        '.DDD..DDD.',
+      ],
+      pal,
+      2,
+      0,
+      24
+    );
+  }
+  return canvas;
+}
+
+function generateHorrorSprite(kind: HorrorEnemyKind): HTMLCanvasElement {
+  if (kind === 'shadow_stalker') {
+    const canvas = createOffscreenCanvas(24, 52);
+    const ctx = canvas.getContext('2d')!;
+    drawMatrix(
+      ctx,
+      [
+        '....KKKK....',
+        '...KKKKKK...',
+        '..KKRRRRKK..',
+        '..KKWKKWKK..',
+        '...KKKKKK...',
+        '...KKGGKK...',
+        '.KKKKKKKKKK.',
+        'K.KKGKKGKK.K',
+        'K.KKGGGGKK.K',
+        'K..KKKKKK..K',
+        'K..KKGGKK..K',
+        '...KKKKKK...',
+        '...KK..KK...',
+        '..KK....KK..',
+        '..KK....KK..',
+        '.KK......KK.',
+        '.CC......CC.',
+      ],
+      { K: '#09090b', G: '#27272a', R: '#dc2626', W: '#fecaca', C: '#7f1d1d' },
+      2,
+      0,
+      18
+    );
+    return canvas;
+  }
+
+  // colossus_reaper (26x54)
+  const canvas = createOffscreenCanvas(26, 54);
+  const ctx = canvas.getContext('2d')!;
+  drawMatrix(
+    ctx,
+    [
+      '.R.........R.',
+      '.KK.KKKKK.KK.',
+      '..KKKKKKKKK..',
+      '..KKWWWWKKK..',
+      '..KKRRRRKKK..',
+      '...KKKKKKK...',
+      '.KKKKKKKKKKK.',
+      'KKKKKKKKKKKKK',
+      'KK.KKDDDKK.KK',
+      'KK.KKDDDKK.KK',
+      'K..KKKKKKK..K',
+      '...KKKKKKK...',
+      '..KKK...KKK..',
+      '..KK.....KK..',
+      '..KK.....KK..',
+      '.KK.......KK.',
+      '.RR.......RR.',
+    ],
+    { K: '#050507', D: '#3f3f46', R: '#ef4444', W: '#ffffff' },
+    2,
+    0,
+    20
+  );
+  return canvas;
+}
+
+function generateColossalSwordSprite(): HTMLCanvasElement {
+  // Espada colosal de 56px de alto (> 1.5x la altura del jugador)
+  const canvas = createOffscreenCanvas(18, 56);
+  const ctx = canvas.getContext('2d')!;
+  drawMatrix(
+    ctx,
+    [
+      '....E....',
+      '...ERE...',
+      '...ERE...',
+      '..EBBBE..',
+      '..EBRBE..',
+      '..EBBBE..',
+      '..EBRBE..',
+      '..EBBBE..',
+      '..EBRBE..',
+      '..EBBBE..',
+      '..EBRBE..',
+      '..EBBBE..',
+      '..EBRBE..',
+      '..EBBBE..',
+      '..EBRBE..',
+      '..EBBBE..',
+      '..EBRBE..',
+      '..EBBBE..',
+      '..EBBBE..',
+      '.GGGGGGG.',
+      'RGGGGGGGR',
+      '....H....',
+      '....H....',
+      '....H....',
+      '...HHH...',
+    ],
+    { E: '#e2e8f0', B: '#18181b', R: '#ef4444', G: '#52525b', H: '#27272a' },
+    2,
+    0,
+    4
+  );
+  return canvas;
+}
+
+function generateScreamerPortrait(kind: HorrorEnemyKind): HTMLCanvasElement {
+  const canvas = createOffscreenCanvas(48, 48);
+  const ctx = canvas.getContext('2d')!;
+  ctx.fillStyle = '#030305';
+  ctx.fillRect(0, 0, 48, 48);
+
+  if (kind === 'shadow_stalker') {
+    drawMatrix(
+      ctx,
+      [
+        '....KKKKKKKKKKKKKKKK....',
+        '...KKKKKKKKKKKKKKKKKK...',
+        '..KKKKKKKKKKKKKKKKKKKK..',
+        '.KKKKKKKKKKKKKKKKKKKKKK.',
+        '.KKKBBBBKKKKKKKKBBBBKKK.',
+        '.KKBRRRRBKKKKKKBRRRRBKK.',
+        '.KKBRWWRBKKKKKKBRWWRBKK.',
+        '.KKBRRRRBKKKKKKBRRRRBKK.',
+        '.KKKBBBBKKKKKKKKBBBBKKK.',
+        '.KKKKKKKKKKKKKKKKKKKKKK.',
+        '..KKKKKKKKKRRKKKKKKKKK..',
+        '..KKKKKKKRRRRRRKKKKKKK..',
+        '..KKKKKRRRRRRRRRRKKKKK..',
+        '..KKKKRWRWRWRWRWRWKKKK..',
+        '..KKKKRRRRRRRRRRRRKKKK..',
+        '..KKKKRWRWRWRWRWRWKKKK..',
+        '...KKKKRRRRRRRRRRKKKK...',
+        '...KKKKKKRRRRRRKKKKKK...',
+        '....KKKKKKKKKKKKKKKK....',
+        '.....KKKKKKKKKKKKKK.....',
+      ],
+      { K: '#09090b', B: '#450a0a', R: '#dc2626', W: '#ffffff' },
+      2,
+      0,
+      4
+    );
+  } else {
+    drawMatrix(
+      ctx,
+      [
+        '.RR..................RR.',
+        '.RRR....KKKKKKKK....RRR.',
+        '..RRR.KKKKKKKKKKKK.RRR..',
+        '..KKKKKKKKKKKKKKKKKKKK..',
+        '..KKKKGGGGGGGGGGGGKKKK..',
+        '.KKKKGGGGGGGGGGGGGGKKKK.',
+        '.KKKGGGRRRRGGGRRRRGGKKK.',
+        '.KKKGGRWWWWRGRWWWWRGKKK.',
+        '.KKKGGGRRRRGGGRRRRGGKKK.',
+        '.KKKKGGGGGGGGGGGGGGKKKK.',
+        '.KKKKGGGKKKKKKKKGGGKKKK.',
+        '..KKKKGGRRRRRRRRGGKKKK..',
+        '..KKKKGRWWRWWWRWWRKKKK..',
+        '..KKKKGRRRRRRRRRRRKKKK..',
+        '..KKKKGRWWRWWWRWWRKKKK..',
+        '...KKKKGRRRRRRRRGKKKK...',
+        '...KKKKKKGGGGGGKKKKKK...',
+        '....KKKKKKKKKKKKKKKK....',
+      ],
+      { K: '#050507', G: '#27272a', R: '#ef4444', W: '#ffffff' },
+      2,
+      0,
+      6
+    );
+  }
+
+  return canvas;
+}
+
 export function getSpriteAtlas(): SpriteAtlas {
   if (cachedAtlas) return cachedAtlas;
 
@@ -1032,6 +1338,18 @@ export function getSpriteAtlas(): SpriteAtlas {
     'stone_sword',
     'iron_sword',
     'gold_sword',
+    'wood_helmet',
+    'wood_chestplate',
+    'wood_boots',
+    'leather_helmet',
+    'leather_chestplate',
+    'leather_boots',
+    'iron_helmet',
+    'iron_chestplate',
+    'iron_boots',
+    'gold_helmet',
+    'gold_chestplate',
+    'gold_boots',
   ];
 
   const items = {} as Record<ItemId, HTMLCanvasElement>;
@@ -1040,6 +1358,16 @@ export function getSpriteAtlas(): SpriteAtlas {
     const sprite = generateItemSprite(id, tiles);
     items[id] = sprite;
     itemDataUrls[id] = sprite.toDataURL('image/png');
+  }
+
+  const materials: ArmorMaterial[] = ['wood', 'leather', 'iron', 'gold'];
+  const armorOverlays = {} as Record<ArmorMaterial, Record<ArmorSlotType, HTMLCanvasElement>>;
+  for (const mat of materials) {
+    armorOverlays[mat] = {
+      helmet: generateArmorOverlay(mat, 'helmet'),
+      chestplate: generateArmorOverlay(mat, 'chestplate'),
+      boots: generateArmorOverlay(mat, 'boots'),
+    };
   }
 
   cachedAtlas = {
@@ -1056,6 +1384,16 @@ export function getSpriteAtlas(): SpriteAtlas {
       normal: generateZombieSprite(false),
       explosive: generateZombieSprite(true),
     },
+    horrors: {
+      shadow_stalker: generateHorrorSprite('shadow_stalker'),
+      colossus_reaper: generateHorrorSprite('colossus_reaper'),
+    },
+    colossalSword: generateColossalSwordSprite(),
+    screamerPortraits: {
+      shadow_stalker: generateScreamerPortrait('shadow_stalker'),
+      colossus_reaper: generateScreamerPortrait('colossus_reaper'),
+    },
+    armorOverlays,
     animals: {
       cow: generateAnimalSprite('cow'),
       pig: generateAnimalSprite('pig'),

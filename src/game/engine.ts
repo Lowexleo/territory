@@ -3,6 +3,7 @@ import { SpriteAtlas, getSpriteAtlas } from './sprites';
 import {
   AnimalEntity,
   AnimalKind,
+  ArmorSlotType,
   CHEST_SIZE,
   CRAFTING_RECIPES,
   CraftingRecipe,
@@ -10,8 +11,10 @@ import {
   DroppedItem,
   EnemyEntity,
   EnemyKind,
+  EquippedArmor,
   FloatingText,
   HOTBAR_SIZE,
+  HorrorEnemyKind,
   HudSnapshot,
   INVENTORY_SIZE,
   ITEM_DEFS,
@@ -123,8 +126,15 @@ export class GameEngine {
   private touchMoveDir: -1 | 0 | 1 = 0;
   private touchJumpHeld = false;
   private touchPrimaryDown = false;
+  private touchMoveAxis = 0;
   public touchAimActive = false;
   private hasCustomTouchAim = false;
+
+  public armor: EquippedArmor = {
+    helmet: null,
+    chestplate: null,
+    boots: null,
+  };
 
   // Minería actual y feel
   private miningTileX = -1;
@@ -155,12 +165,12 @@ export class GameEngine {
 
   // Callbacks
   private onHudUpdate: (snapshot: HudSnapshot) => void;
-  private onGameOver: () => void;
+  private onGameOver: (killerHorror?: HorrorEnemyKind) => void;
   private hudSyncTimer = 0;
 
   constructor(
     onHudUpdate: (snapshot: HudSnapshot) => void,
-    onGameOver: () => void
+    onGameOver: (killerHorror?: HorrorEnemyKind) => void
   ) {
     this.atlas = getSpriteAtlas();
     this.onHudUpdate = onHudUpdate;
@@ -214,6 +224,7 @@ export class GameEngine {
     this.chests = world.chests;
     this.activeChestKey = null;
     this.inventory = createInitialInventory();
+    this.armor = { helmet: null, chestplate: null, boots: null };
     this.selectedSlot = 0;
     this.player = this.createDefaultPlayer(world.spawnTileX, world.spawnTileY);
     this.enemies = [];
@@ -262,6 +273,7 @@ export class GameEngine {
         tilesRle: encodeRle(this.tiles),
         wallsRle: encodeRle(this.walls),
         chests: this.chests,
+        armor: this.armor,
         player: {
           x: this.player.x,
           y: this.player.y,
@@ -322,6 +334,11 @@ export class GameEngine {
       this.enemies = [];
       this.animals = [];
       this.foodCooldown = 0;
+      this.armor = {
+        helmet: data.armor?.helmet && ITEM_DEFS[data.armor.helmet] ? data.armor.helmet : null,
+        chestplate: data.armor?.chestplate && ITEM_DEFS[data.armor.chestplate] ? data.armor.chestplate : null,
+        boots: data.armor?.boots && ITEM_DEFS[data.armor.boots] ? data.armor.boots : null,
+      };
 
       this.inventory = data.inventory.slice(0, INVENTORY_SIZE);
       while (this.inventory.length < INVENTORY_SIZE) {
@@ -519,6 +536,7 @@ export class GameEngine {
     this.mouseRightDown = false;
     this.jumpHeld = false;
     this.touchMoveDir = 0;
+    this.touchMoveAxis = 0;
     this.touchJumpHeld = false;
     this.touchPrimaryDown = false;
   }
@@ -527,6 +545,7 @@ export class GameEngine {
     this.touchControlsActive = active;
     if (!active) {
       this.touchMoveDir = 0;
+      this.touchMoveAxis = 0;
       this.touchJumpHeld = false;
       this.touchPrimaryDown = false;
       this.touchAimActive = false;
@@ -535,6 +554,13 @@ export class GameEngine {
 
   public setTouchMove(dir: -1 | 0 | 1) {
     this.touchMoveDir = dir;
+    this.touchMoveAxis = dir;
+  }
+
+  public setTouchMoveAxis(axis: number) {
+    const clamped = Math.max(-1, Math.min(1, axis));
+    this.touchMoveAxis = Math.abs(clamped) < 0.15 ? 0 : clamped;
+    this.touchMoveDir = this.touchMoveAxis > 0 ? 1 : this.touchMoveAxis < 0 ? -1 : 0;
   }
 
   public setTouchJump(down: boolean) {
@@ -1027,6 +1053,12 @@ export class GameEngine {
       return;
     }
 
+    // 2b. Si es armadura equipable
+    if (itemDef.category === 'armor' && itemDef.armorSlot) {
+      this.equipArmorFromInventory(this.selectedSlot);
+      return;
+    }
+
     // 3. Si es un bloque colocable
     if (!inReach || itemDef.placesTile === undefined) return;
     if (this.getTile(tx, ty) !== TileId.AIR) return;
@@ -1281,7 +1313,9 @@ export class GameEngine {
 
         landedHit = true;
         const hitColor =
-          enemy.kind === 'explosive_zombie'
+          enemy.kind === 'shadow_stalker' || enemy.kind === 'colossus_reaper'
+            ? '#ef4444'
+            : enemy.kind === 'explosive_zombie'
             ? '#facc15'
             : enemy.kind === 'zombie'
             ? '#84cc16'
@@ -1379,6 +1413,17 @@ export class GameEngine {
           } else if (Math.random() < 0.35) {
             this.spawnDroppedItem('bread', 1, cx, cy);
           }
+        } else if (enemy.kind === 'shadow_stalker' || enemy.kind === 'colossus_reaper') {
+          this.spawnBurstParticles(cx, cy, '#dc2626', 20);
+          this.spawnBurstParticles(cx, cy, '#09090b', 18);
+          this.spawnDroppedItem('gold_ore', 2 + Math.floor(Math.random() * 2), cx, cy);
+          this.spawnDroppedItem('iron_ore', 2 + Math.floor(Math.random() * 2), cx, cy);
+          this.spawnDroppedItem('coal', 3, cx, cy);
+          if (Math.random() < 0.55) {
+            this.spawnDroppedItem('healing_potion', 1, cx, cy);
+          } else {
+            this.spawnDroppedItem('cooked_meat', 1, cx, cy);
+          }
         } else {
           // explosive_zombie eliminado antes de detonar
           this.spawnBurstParticles(cx, cy, '#facc15', 16);
@@ -1392,6 +1437,98 @@ export class GameEngine {
       }
     }
     this.enemies = alive;
+  }
+
+  public getTotalDefense(): number {
+    const slots: ArmorSlotType[] = ['helmet', 'chestplate', 'boots'];
+    let total = 0;
+    for (const s of slots) {
+      const id = this.armor[s];
+      if (id && ITEM_DEFS[id]?.defense) {
+        total += ITEM_DEFS[id].defense ?? 0;
+      }
+    }
+    return total;
+  }
+
+  public equipArmorFromInventory(invIdx: number): boolean {
+    if (invIdx < 0 || invIdx >= INVENTORY_SIZE) return false;
+    const slot = this.inventory[invIdx];
+    if (!slot.itemId || slot.count <= 0) return false;
+    const def = ITEM_DEFS[slot.itemId];
+    if (def.category !== 'armor' || !def.armorSlot) return false;
+
+    const targetArmorSlot = def.armorSlot;
+    const prevEquipped = this.armor[targetArmorSlot];
+    this.armor[targetArmorSlot] = slot.itemId;
+    slot.itemId = prevEquipped;
+    slot.count = prevEquipped ? 1 : 0;
+
+    soundEngine.playPlace();
+    this.saveToStorage();
+    this.emitHudSnapshot();
+    return true;
+  }
+
+  public unequipArmorSlot(slotType: ArmorSlotType): boolean {
+    const equippedId = this.armor[slotType];
+    if (!equippedId) return false;
+    const emptySlot = this.inventory.find((s) => s.itemId === null);
+    if (!emptySlot) {
+      this.addFloatingText(
+        this.player.x + this.player.width / 2,
+        this.player.y - 10,
+        'Inventario lleno',
+        '#fbbf24'
+      );
+      return false;
+    }
+    emptySlot.itemId = equippedId;
+    emptySlot.count = 1;
+    this.armor[slotType] = null;
+    soundEngine.playPlace();
+    this.saveToStorage();
+    this.emitHudSnapshot();
+    return true;
+  }
+
+  public handleArmorSlotClick(slotType: ArmorSlotType, selectedInvIdx: number | null): boolean {
+    if (selectedInvIdx !== null) {
+      const invSlot = this.inventory[selectedInvIdx];
+      const def = invSlot?.itemId ? ITEM_DEFS[invSlot.itemId] : null;
+      if (def?.category === 'armor' && def.armorSlot === slotType) {
+        return this.equipArmorFromInventory(selectedInvIdx);
+      }
+    }
+    return this.unequipArmorSlot(slotType);
+  }
+
+  private applyPlayerDamage(
+    rawDamage: number,
+    sourceKind: EnemyKind | 'explosion',
+    knockDir: number,
+    knockX: number,
+    knockY: number
+  ) {
+    const defense = this.getTotalDefense();
+    const finalDmg = Math.max(1, Math.round(rawDamage - defense * 0.6));
+    const pcx = this.player.x + this.player.width / 2;
+
+    this.player.hp = Math.max(0, this.player.hp - finalDmg);
+    this.player.invulnTimer = 0.9;
+    this.player.vx = knockDir * knockX;
+    this.player.vy = knockY;
+    soundEngine.playHurt();
+    this.addFloatingText(pcx, this.player.y - 8, `-${finalDmg}`, '#f87171');
+    this.emitHudSnapshot();
+
+    if (this.player.hp <= 0) {
+      if (sourceKind === 'shadow_stalker' || sourceKind === 'colossus_reaper') {
+        this.onGameOver(sourceKind);
+      } else {
+        this.onGameOver();
+      }
+    }
   }
 
   private cleanupDeadAnimals() {
@@ -1667,13 +1804,14 @@ export class GameEngine {
       this.player.hp = Math.min(this.player.maxHp, this.player.hp + 2);
     }
 
-    // Movimiento horizontal del jugador (teclado + pad táctil multi-touch)
+    // Movimiento horizontal del jugador (teclado + joystick circular táctil)
     if (!this.inventoryOpen) {
-      const moveLeft = this.keys.has('KeyA') || this.keys.has('ArrowLeft') || this.touchMoveDir === -1;
-      const moveRight = this.keys.has('KeyD') || this.keys.has('ArrowRight') || this.touchMoveDir === 1;
-      const dir = (moveRight ? 1 : 0) - (moveLeft ? 1 : 0);
+      const moveLeft = this.keys.has('KeyA') || this.keys.has('ArrowLeft');
+      const moveRight = this.keys.has('KeyD') || this.keys.has('ArrowRight');
+      const kbDir = (moveRight ? 1 : 0) - (moveLeft ? 1 : 0);
+      const moveAxis = kbDir !== 0 ? kbDir : this.touchMoveAxis;
 
-      const targetSpeed = dir * 215;
+      const targetSpeed = moveAxis * 215;
       const accel = this.player.onGround ? 1850 : 1200;
       if (this.player.vx < targetSpeed) {
         this.player.vx = Math.min(targetSpeed, this.player.vx + accel * dt);
@@ -1681,9 +1819,9 @@ export class GameEngine {
         this.player.vx = Math.max(targetSpeed, this.player.vx - accel * dt);
       }
 
-      if (dir !== 0) {
-        this.player.facing = dir > 0 ? 1 : -1;
-        this.player.walkCycle += dt * 11;
+      if (Math.abs(moveAxis) > 0.05) {
+        this.player.facing = moveAxis > 0 ? 1 : -1;
+        this.player.walkCycle += dt * 11 * Math.max(0.45, Math.abs(moveAxis));
       } else {
         this.player.walkCycle = 0;
       }
@@ -2397,24 +2535,15 @@ export class GameEngine {
       }
     }
 
-    // Daño y empuje radial al jugador
+    // Daño y empuje radial al jugador (reducido por armadura)
     const pcx = this.player.x + this.player.width / 2;
     const pcy = this.player.y + this.player.height / 2;
     const playerDist = Math.hypot(pcx - ex, pcy - ey);
     if (playerDist < blastRadiusPx && this.player.invulnTimer <= 0) {
       const falloff = 1 - playerDist / blastRadiusPx;
-      const dmg = Math.max(8, Math.round(maxDmg * falloff));
+      const rawDmg = Math.max(8, Math.round(maxDmg * falloff));
       const knockDir = pcx >= ex ? 1 : -1;
-      this.player.hp = Math.max(0, this.player.hp - dmg);
-      this.player.invulnTimer = 0.9;
-      this.player.vx = knockDir * (260 + falloff * 180);
-      this.player.vy = -290;
-      soundEngine.playHurt();
-      this.addFloatingText(pcx, this.player.y - 10, `-${dmg}`, '#f87171');
-      this.emitHudSnapshot();
-      if (this.player.hp <= 0) {
-        this.onGameOver();
-      }
+      this.applyPlayerDamage(rawDmg, 'explosion', knockDir, 260 + falloff * 180, -290);
     }
 
     // Daño radial a otras entidades cercanas
@@ -2505,6 +2634,78 @@ export class GameEngine {
             enemy.onGround = false;
           }
         }
+      } else if (enemy.kind === 'shadow_stalker' || enemy.kind === 'colossus_reaper') {
+        // Entidades aterradoras de élite: acechan en oscuridad y emiten niebla sombría
+        enemy.facing = dirToPlayer;
+        enemy.mistTimer = (enemy.mistTimer ?? 0) - dt;
+        if (enemy.mistTimer <= 0) {
+          enemy.mistTimer = 0.14;
+          this.particles.push({
+            x: ecx + (Math.random() - 0.5) * enemy.width,
+            y: enemy.y + Math.random() * enemy.height,
+            vx: (Math.random() - 0.5) * 28,
+            vy: -18 - Math.random() * 25,
+            life: 0.45 + Math.random() * 0.25,
+            maxLife: 0.7,
+            color: Math.random() < 0.7 ? '#09090b' : '#7f1d1d',
+            size: 4,
+          });
+        }
+
+        if (enemy.kind === 'colossus_reaper') {
+          if ((enemy.attackCooldown ?? 0) > 0) {
+            enemy.attackCooldown = Math.max(0, (enemy.attackCooldown ?? 0) - dt);
+          }
+          if ((enemy.swingTimer ?? 0) > 0) {
+            enemy.swingTimer = Math.max(0, (enemy.swingTimer ?? 0) - dt);
+          }
+          // Ataque de espada colosal de amplio alcance (20 base + 10 corte = 30 bruto)
+          if (distToPlayer <= 80 && (enemy.attackCooldown ?? 0) <= 0) {
+            enemy.swingDuration = 0.34;
+            enemy.swingTimer = 0.34;
+            enemy.attackCooldown = 1.45;
+            enemy.swingAimAngle = Math.atan2(pcy - ecy, pcx - ecx);
+            soundEngine.playColossalSlash();
+            this.cameraShakeIntensity = 3.2;
+            this.cameraShakeTimer = 0.14;
+
+            if (this.player.invulnTimer <= 0) {
+              const slashDmg = enemy.damage + (enemy.bonusSwordDamage ?? 10);
+              const knockDir = pcx >= ecx ? 1 : -1;
+              this.applyPlayerDamage(slashDmg, enemy.kind, knockDir, 330, -270);
+              if (this.player.hp <= 0) return;
+            }
+          }
+        }
+
+        const chases = distToPlayer < 560;
+        const stalkingPulse =
+          enemy.kind === 'shadow_stalker'
+            ? 106 + Math.sin(this.timeOfDay * 400 + enemy.id) * 22
+            : (enemy.swingTimer ?? 0) > 0
+            ? 40
+            : 88;
+
+        if (chases) {
+          enemy.vx = dirToPlayer * stalkingPulse;
+          enemy.walkCycle += dt * 10;
+          const frontX =
+            dirToPlayer > 0
+              ? Math.floor((enemy.x + enemy.width + 4) / TILE_SIZE)
+              : Math.floor((enemy.x - 4) / TILE_SIZE);
+          const feetTy = Math.floor((enemy.y + enemy.height - 2) / TILE_SIZE);
+          if (
+            enemy.onGround &&
+            this.isSolidAt(frontX, feetTy) &&
+            !this.isSolidAt(frontX, feetTy - 2)
+          ) {
+            enemy.vy = -370;
+            enemy.onGround = false;
+          }
+        } else {
+          enemy.vx *= 0.85;
+          enemy.walkCycle = 0;
+        }
       } else {
         // Zombie o Zombie Explosivo: camina hacia el jugador y salta obstáculos de 1 bloque
         enemy.facing = dirToPlayer;
@@ -2540,7 +2741,7 @@ export class GameEngine {
       enemy.vy = Math.min(600, enemy.vy + 1150 * dt);
       this.moveWithCollision(enemy, dt);
 
-      // Colisión por contacto con el jugador (slimes y zombies normales)
+      // Colisión por contacto con el jugador
       if (
         enemy.kind !== 'explosive_zombie' &&
         this.player.invulnTimer <= 0 &&
@@ -2549,17 +2750,9 @@ export class GameEngine {
         enemy.y < this.player.y + this.player.height &&
         enemy.y + enemy.height > this.player.y
       ) {
-        this.player.hp = Math.max(0, this.player.hp - enemy.damage);
-        this.player.invulnTimer = 0.9;
         const knockDir = pcx >= ecx ? 1 : -1;
-        this.player.vx = knockDir * 240;
-        this.player.vy = -240;
-        soundEngine.playHurt();
-        this.addFloatingText(pcx, this.player.y - 8, `-${enemy.damage}`, '#f87171');
-        this.emitHudSnapshot();
-
+        this.applyPlayerDamage(enemy.damage, enemy.kind, knockDir, 245, -240);
         if (this.player.hp <= 0) {
-          this.onGameOver();
           return;
         }
       }
@@ -2606,9 +2799,13 @@ export class GameEngine {
 
     const enemyRoll = Math.random();
     let kind: EnemyKind = 'slime';
-    if (enemyRoll < 0.22) {
+    if (enemyRoll < 0.13) {
+      kind = 'colossus_reaper';
+    } else if (enemyRoll < 0.26) {
+      kind = 'shadow_stalker';
+    } else if (enemyRoll < 0.44) {
       kind = 'explosive_zombie';
-    } else if (enemyRoll < 0.56) {
+    } else if (enemyRoll < 0.72) {
       kind = 'zombie';
     }
 
@@ -2650,6 +2847,39 @@ export class GameEngine {
         fuseActive: false,
         fuseTimer: 0,
         fuseDuration: 0.75,
+      });
+    } else if (kind === 'shadow_stalker' || kind === 'colossus_reaper') {
+      const isReaper = kind === 'colossus_reaper';
+      this.enemies.push({
+        id: this.nextEntityId++,
+        kind,
+        variant,
+        x: tx * TILE_SIZE,
+        y: pick.y * TILE_SIZE - 26,
+        vx: 0,
+        vy: 0,
+        width: isReaper ? 24 : 22,
+        height: isReaper ? 50 : 48,
+        hp: 250,
+        maxHp: 250,
+        damage: 20,
+        bonusSwordDamage: isReaper ? 10 : 0,
+        onGround: false,
+        jumpCooldown: 0,
+        hitFlash: 0,
+        stunTimer: 0,
+        hitCooldown: 0,
+        lastHitSwingId: -1,
+        facing: 1,
+        walkCycle: 0,
+        fuseActive: false,
+        fuseTimer: 0,
+        fuseDuration: 0.75,
+        attackCooldown: 0.8,
+        swingTimer: 0,
+        swingDuration: 0.34,
+        swingAimAngle: 0,
+        mistTimer: 0.1,
       });
     } else {
       const isExplosive = kind === 'explosive_zombie';
@@ -2713,6 +2943,8 @@ export class GameEngine {
       maxHp: this.player.maxHp,
       selectedSlot: this.selectedSlot,
       inventory: this.inventory.map((s) => ({ ...s })),
+      armor: { ...this.armor },
+      defense: this.getTotalDefense(),
       timeOfDay: this.timeOfDay,
       dayCount: this.dayCount,
       depthLabel,
@@ -2901,7 +3133,7 @@ export class GameEngine {
       }
     }
 
-    // 7. Enemigos (Slimes, Zombies, Zombies Explosivos) con barra de vida y mecha visual
+    // 7. Enemigos (Slimes, Zombies, Zombies Explosivos y Entidades Aterradoras de Élite)
     for (const enemy of this.enemies) {
       if (enemy.kind === 'slime') {
         const sprite = this.atlas.slimes[enemy.variant];
@@ -2915,6 +3147,69 @@ export class GameEngine {
         }
         ctx.drawImage(sprite, -12, -18, 24, 18);
         ctx.restore();
+      } else if (enemy.kind === 'shadow_stalker' || enemy.kind === 'colossus_reaper') {
+        const sprite = this.atlas.horrors[enemy.kind];
+        const sprW = sprite.width;
+        const sprH = sprite.height;
+        const bob = enemy.walkCycle > 0 ? Math.abs(Math.sin(enemy.walkCycle)) * 2.5 : 0;
+        const twitch = Math.sin(nowSec * 19 + enemy.id) * 1.1;
+        const ecx = enemy.x + enemy.width / 2;
+        const ecy = enemy.y + enemy.height / 2;
+
+        // Aura sombría ominosa
+        const aura = ctx.createRadialGradient(ecx, ecy, 4, ecx, ecy, 38);
+        aura.addColorStop(0, 'rgba(127, 29, 29, 0.35)');
+        aura.addColorStop(1, 'rgba(9, 9, 11, 0)');
+        ctx.fillStyle = aura;
+        ctx.fillRect(ecx - 38, ecy - 38, 76, 76);
+
+        // Estela de corte oscura si el Segador está blandiendo la espada colosal
+        if (enemy.kind === 'colossus_reaper' && (enemy.swingTimer ?? 0) > 0) {
+          const swingT = 1 - (enemy.swingTimer ?? 0) / Math.max(0.01, enemy.swingDuration ?? 0.34);
+          const aim = enemy.swingAimAngle ?? 0;
+          const arcHalf = 1.35;
+          ctx.save();
+          ctx.beginPath();
+          ctx.moveTo(ecx, ecy);
+          ctx.arc(ecx, ecy, 76, aim - arcHalf, aim + arcHalf);
+          ctx.closePath();
+          ctx.fillStyle = `rgba(127, 29, 29, ${(0.35 * (1 - swingT)).toFixed(2)})`;
+          ctx.fill();
+          ctx.beginPath();
+          ctx.arc(ecx, ecy, 75, aim - arcHalf, aim + arcHalf);
+          ctx.strokeStyle = `rgba(239, 68, 68, ${(0.85 * (1 - swingT)).toFixed(2)})`;
+          ctx.lineWidth = 4;
+          ctx.stroke();
+          ctx.restore();
+        }
+
+        ctx.save();
+        ctx.translate(ecx + twitch, enemy.y + enemy.height - bob);
+        ctx.scale(enemy.facing, 1);
+        if (enemy.hitFlash > 0) {
+          ctx.filter = 'brightness(0) invert(1)';
+        }
+        ctx.drawImage(sprite, -sprW / 2, -sprH, sprW, sprH);
+        ctx.restore();
+
+        // Espada Colosal sobredimensionada (56px de alto > 1.5x la altura del jugador)
+        if (enemy.kind === 'colossus_reaper') {
+          const swordSprite = this.atlas.colossalSword;
+          ctx.save();
+          if ((enemy.swingTimer ?? 0) > 0) {
+            const t = 1 - (enemy.swingTimer ?? 0) / Math.max(0.01, enemy.swingDuration ?? 0.34);
+            const aim = enemy.swingAimAngle ?? 0;
+            const swingAngle = aim + enemy.facing * (-1.2 + t * 2.4);
+            ctx.translate(ecx, ecy - 2);
+            ctx.rotate(swingAngle + Math.PI / 2);
+            ctx.drawImage(swordSprite, -9, -54, 18, 56);
+          } else {
+            ctx.translate(ecx + enemy.facing * 8, ecy + 2);
+            ctx.rotate(enemy.facing * 0.42);
+            ctx.drawImage(swordSprite, -9, -50, 18, 56);
+          }
+          ctx.restore();
+        }
       } else {
         const isExplosive = enemy.kind === 'explosive_zombie';
         const sprite = isExplosive ? this.atlas.zombies.explosive : this.atlas.zombies.normal;
@@ -2953,11 +3248,11 @@ export class GameEngine {
       }
 
       if (enemy.hp < enemy.maxHp) {
-        const barW = 24;
+        const barW = enemy.maxHp >= 200 ? 36 : 24;
         const pct = Math.max(0, enemy.hp / enemy.maxHp);
         ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
         ctx.fillRect(enemy.x + enemy.width / 2 - barW / 2 - 1, enemy.y - 8, barW + 2, 4);
-        ctx.fillStyle = '#ef4444';
+        ctx.fillStyle = enemy.maxHp >= 200 ? '#dc2626' : '#ef4444';
         ctx.fillRect(enemy.x + enemy.width / 2 - barW / 2, enemy.y - 7, barW * pct, 2);
       }
     }
@@ -3039,6 +3334,14 @@ export class GameEngine {
     ctx.translate(centerX, centerY);
     ctx.scale(p.facing, 1);
     ctx.drawImage(sprite, -10, -18, 20, 36);
+    const armorOrder: ArmorSlotType[] = ['boots', 'chestplate', 'helmet'];
+    for (const slotType of armorOrder) {
+      const pieceId = this.armor[slotType];
+      const mat = pieceId ? ITEM_DEFS[pieceId]?.armorMaterial : undefined;
+      if (mat) {
+        ctx.drawImage(this.atlas.armorOverlays[mat][slotType], -10, -18, 20, 36);
+      }
+    }
     ctx.restore();
 
     // Dibujar ítem equipado al golpear (orientado al cursor) o en reposo

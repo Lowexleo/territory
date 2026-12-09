@@ -6,7 +6,7 @@ export const INVENTORY_SIZE = 27; // 9 hotbar + 18 backpack
 export const CHEST_SIZE = 18;
 export const MAX_STACK = 99;
 export const MAX_REACH_TILES = 5.5;
-export const DAY_DURATION_SEC = 180; // 3 minutos por ciclo día/noche completo
+export const DAY_DURATION_SEC = 240; // Ciclo completo de 4 min (~120s de día y ~120s de noche)
 
 export enum TileId {
   AIR = 0,
@@ -69,9 +69,24 @@ export type ItemId =
   | 'wood_sword'
   | 'stone_sword'
   | 'iron_sword'
-  | 'gold_sword';
+  | 'gold_sword'
+  | 'wood_helmet'
+  | 'wood_chestplate'
+  | 'wood_boots'
+  | 'leather_helmet'
+  | 'leather_chestplate'
+  | 'leather_boots'
+  | 'iron_helmet'
+  | 'iron_chestplate'
+  | 'iron_boots'
+  | 'gold_helmet'
+  | 'gold_chestplate'
+  | 'gold_boots';
 
-export type ItemCategory = 'block' | 'pickaxe' | 'axe' | 'sword' | 'consumable' | 'material';
+export type ItemCategory = 'block' | 'pickaxe' | 'axe' | 'sword' | 'consumable' | 'material' | 'armor';
+export type ArmorSlotType = 'helmet' | 'chestplate' | 'boots';
+export type ArmorMaterial = 'wood' | 'leather' | 'iron' | 'gold';
+export type EquippedArmor = Record<ArmorSlotType, ItemId | null>;
 
 export interface ItemDef {
   id: ItemId;
@@ -86,6 +101,9 @@ export interface ItemDef {
   knockback?: number;
   healAmount?: number;
   tier?: number; // Nivel mínimo de pico requerido (0=mano, 1=madera, 2=piedra, 3=hierro)
+  armorSlot?: ArmorSlotType;
+  defense?: number;
+  armorMaterial?: ArmorMaterial;
   description: string;
 }
 
@@ -146,7 +164,8 @@ export interface PlayerState {
 }
 
 export type SlimeVariant = 'green' | 'blue' | 'cave';
-export type EnemyKind = 'slime' | 'zombie' | 'explosive_zombie';
+export type HorrorEnemyKind = 'shadow_stalker' | 'colossus_reaper';
+export type EnemyKind = 'slime' | 'zombie' | 'explosive_zombie' | HorrorEnemyKind;
 export type AnimalKind = 'cow' | 'pig' | 'chicken';
 
 export interface EnemyEntity {
@@ -162,6 +181,7 @@ export interface EnemyEntity {
   hp: number;
   maxHp: number;
   damage: number;
+  bonusSwordDamage?: number;
   onGround: boolean;
   jumpCooldown: number;
   hitFlash: number;
@@ -173,6 +193,11 @@ export interface EnemyEntity {
   fuseActive: boolean;
   fuseTimer: number;
   fuseDuration: number;
+  attackCooldown?: number;
+  swingTimer?: number;
+  swingDuration?: number;
+  swingAimAngle?: number;
+  mistTimer?: number;
 }
 
 export interface AnimalEntity {
@@ -231,13 +256,15 @@ export interface FloatingText {
   maxLife: number;
 }
 
-export type GameScreenState = 'TITLE_MENU' | 'PLAYING' | 'GAME_OVER';
+export type GameScreenState = 'TITLE_MENU' | 'PLAYING' | 'SCREAMER' | 'GAME_OVER';
 
 export interface HudSnapshot {
   hp: number;
   maxHp: number;
   selectedSlot: number;
   inventory: InventorySlot[];
+  armor: EquippedArmor;
+  defense: number;
   timeOfDay: number; // 0..1 (0.25 = amanecer, 0.5 = mediodía, 0.75 = atardecer, 0.0 = medianoche)
   dayCount: number;
   depthLabel: string;
@@ -260,6 +287,7 @@ export interface SerializedWorld {
   tilesRle: number[]; // [tileId, count, ...]
   wallsRle: number[]; // [wallId, count, ...]
   chests?: Record<string, InventorySlot[]>;
+  armor?: EquippedArmor;
   player: {
     x: number;
     y: number;
@@ -777,6 +805,126 @@ export const ITEM_DEFS: Record<ItemId, ItemDef> = {
     attackRange: 77,
     description: 'Espada real devastadora (52 Daño · Alcance máximo).',
   },
+  wood_helmet: {
+    id: 'wood_helmet',
+    name: 'Casco de Madera',
+    category: 'armor',
+    stackable: false,
+    armorSlot: 'helmet',
+    defense: 2,
+    armorMaterial: 'wood',
+    description: 'Protección ligera (+2 Defensa).',
+  },
+  wood_chestplate: {
+    id: 'wood_chestplate',
+    name: 'Pechera de Madera',
+    category: 'armor',
+    stackable: false,
+    armorSlot: 'chestplate',
+    defense: 3,
+    armorMaterial: 'wood',
+    description: 'Coraza rústica de tablones (+3 Defensa).',
+  },
+  wood_boots: {
+    id: 'wood_boots',
+    name: 'Grebas de Madera',
+    category: 'armor',
+    stackable: false,
+    armorSlot: 'boots',
+    defense: 2,
+    armorMaterial: 'wood',
+    description: 'Botas reforzadas de madera (+2 Defensa).',
+  },
+  leather_helmet: {
+    id: 'leather_helmet',
+    name: 'Capucha de Cuero',
+    category: 'armor',
+    stackable: false,
+    armorSlot: 'helmet',
+    defense: 3,
+    armorMaterial: 'leather',
+    description: 'Casco flexible de explorador (+3 Defensa).',
+  },
+  leather_chestplate: {
+    id: 'leather_chestplate',
+    name: 'Chaleco de Cuero',
+    category: 'armor',
+    stackable: false,
+    armorSlot: 'chestplate',
+    defense: 5,
+    armorMaterial: 'leather',
+    description: 'Pechera resistente de cuero (+5 Defensa).',
+  },
+  leather_boots: {
+    id: 'leather_boots',
+    name: 'Botas de Cuero',
+    category: 'armor',
+    stackable: false,
+    armorSlot: 'boots',
+    defense: 3,
+    armorMaterial: 'leather',
+    description: 'Calzado firme de cuero (+3 Defensa).',
+  },
+  iron_helmet: {
+    id: 'iron_helmet',
+    name: 'Yelmo de Hierro',
+    category: 'armor',
+    stackable: false,
+    armorSlot: 'helmet',
+    defense: 5,
+    armorMaterial: 'iron',
+    description: 'Casco forjado de hierro (+5 Defensa).',
+  },
+  iron_chestplate: {
+    id: 'iron_chestplate',
+    name: 'Coraza de Hierro',
+    category: 'armor',
+    stackable: false,
+    armorSlot: 'chestplate',
+    defense: 8,
+    armorMaterial: 'iron',
+    description: 'Armadura pesada de hierro (+8 Defensa).',
+  },
+  iron_boots: {
+    id: 'iron_boots',
+    name: 'Grebas de Hierro',
+    category: 'armor',
+    stackable: false,
+    armorSlot: 'boots',
+    defense: 5,
+    armorMaterial: 'iron',
+    description: 'Botas blindadas de hierro (+5 Defensa).',
+  },
+  gold_helmet: {
+    id: 'gold_helmet',
+    name: 'Corona de Oro',
+    category: 'armor',
+    stackable: false,
+    armorSlot: 'helmet',
+    defense: 7,
+    armorMaterial: 'gold',
+    description: 'Yelmo real dorado (+7 Defensa).',
+  },
+  gold_chestplate: {
+    id: 'gold_chestplate',
+    name: 'Pechera Dorada',
+    category: 'armor',
+    stackable: false,
+    armorSlot: 'chestplate',
+    defense: 11,
+    armorMaterial: 'gold',
+    description: 'Coraza áurea de élite (+11 Defensa).',
+  },
+  gold_boots: {
+    id: 'gold_boots',
+    name: 'Grebas Doradas',
+    category: 'armor',
+    stackable: false,
+    armorSlot: 'boots',
+    defense: 7,
+    armorMaterial: 'gold',
+    description: 'Botas reales doradas (+7 Defensa).',
+  },
 };
 
 export const CRAFTING_RECIPES: CraftingRecipe[] = [
@@ -984,5 +1132,107 @@ export const CRAFTING_RECIPES: CraftingRecipe[] = [
     ingredients: [{ itemId: 'fiber', count: 4 }],
     requiresWorkbench: false,
     requiresFurnace: true,
+  },
+  {
+    id: 'wood_helmet_craft',
+    result: 'wood_helmet',
+    resultCount: 1,
+    ingredients: [{ itemId: 'planks', count: 5 }],
+    requiresWorkbench: false,
+  },
+  {
+    id: 'wood_chestplate_craft',
+    result: 'wood_chestplate',
+    resultCount: 1,
+    ingredients: [{ itemId: 'planks', count: 8 }],
+    requiresWorkbench: false,
+  },
+  {
+    id: 'wood_boots_craft',
+    result: 'wood_boots',
+    resultCount: 1,
+    ingredients: [{ itemId: 'planks', count: 4 }],
+    requiresWorkbench: false,
+  },
+  {
+    id: 'leather_helmet_craft',
+    result: 'leather_helmet',
+    resultCount: 1,
+    ingredients: [{ itemId: 'leather', count: 3 }],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'leather_chestplate_craft',
+    result: 'leather_chestplate',
+    resultCount: 1,
+    ingredients: [{ itemId: 'leather', count: 5 }],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'leather_boots_craft',
+    result: 'leather_boots',
+    resultCount: 1,
+    ingredients: [{ itemId: 'leather', count: 3 }],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'iron_helmet_craft',
+    result: 'iron_helmet',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'iron_ore', count: 4 },
+      { itemId: 'coal', count: 1 },
+    ],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'iron_chestplate_craft',
+    result: 'iron_chestplate',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'iron_ore', count: 7 },
+      { itemId: 'coal', count: 2 },
+    ],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'iron_boots_craft',
+    result: 'iron_boots',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'iron_ore', count: 4 },
+      { itemId: 'coal', count: 1 },
+    ],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'gold_helmet_craft',
+    result: 'gold_helmet',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'gold_ore', count: 4 },
+      { itemId: 'coal', count: 2 },
+    ],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'gold_chestplate_craft',
+    result: 'gold_chestplate',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'gold_ore', count: 7 },
+      { itemId: 'coal', count: 2 },
+    ],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'gold_boots_craft',
+    result: 'gold_boots',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'gold_ore', count: 4 },
+      { itemId: 'coal', count: 2 },
+    ],
+    requiresWorkbench: true,
   },
 ];

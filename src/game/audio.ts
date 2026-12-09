@@ -93,6 +93,78 @@ class SoundEngine {
   playExplosion() {
     this.playTone(110, 28, 0.34, 'sawtooth', 0.15);
   }
+
+  playColossalSlash() {
+    this.playTone(190, 52, 0.22, 'sawtooth', 0.11);
+  }
+
+  playScreamer(reducedIntensity = false) {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+
+    const now = ctx.currentTime;
+    const duration = reducedIntensity ? 0.75 : 1.35;
+    const volScale = reducedIntensity ? 0.45 : 1.0;
+
+    // 1. Sub-bass impact roar
+    const subOsc = ctx.createOscillator();
+    const subGain = ctx.createGain();
+    subOsc.type = 'sawtooth';
+    subOsc.frequency.setValueAtTime(92, now);
+    subOsc.frequency.exponentialRampToValueAtTime(34, now + duration);
+    subGain.gain.setValueAtTime(0.24 * volScale, now);
+    subGain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+    subOsc.connect(subGain);
+    subGain.connect(ctx.destination);
+    subOsc.start(now);
+    subOsc.stop(now + duration);
+
+    // 2. Dissonant screeching harmonic pair
+    const freqs: [number, number][] = [
+      [620, 1480],
+      [665, 1590],
+      [1120, 420],
+    ];
+    for (const [fStart, fEnd] of freqs) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(fStart, now);
+      osc.frequency.linearRampToValueAtTime(fEnd, now + 0.18);
+      osc.frequency.exponentialRampToValueAtTime(Math.max(120, fStart * 0.45), now + duration);
+
+      gain.gain.setValueAtTime(0.09 * volScale, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + duration);
+    }
+
+    // 3. White-noise static burst through bandpass filter
+    const bufferSize = Math.floor(ctx.sampleRate * Math.min(0.85, duration));
+    const noiseBuffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const output = noiseBuffer.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      output[i] = Math.random() * 2 - 1;
+    }
+    const noise = ctx.createBufferSource();
+    noise.buffer = noiseBuffer;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(1400, now);
+    filter.Q.setValueAtTime(1.4, now);
+
+    const noiseGain = ctx.createGain();
+    noiseGain.gain.setValueAtTime(0.18 * volScale, now);
+    noiseGain.gain.exponentialRampToValueAtTime(0.001, now + Math.min(0.85, duration));
+
+    noise.connect(filter);
+    filter.connect(noiseGain);
+    noiseGain.connect(ctx.destination);
+    noise.start(now);
+    noise.stop(now + Math.min(0.85, duration));
+  }
 }
 
 export const soundEngine = new SoundEngine();
