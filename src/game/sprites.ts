@@ -110,8 +110,10 @@ function generateTileSprite(tileId: TileId): HTMLCanvasElement {
   if (
     tileId === TileId.STONE ||
     tileId === TileId.COAL_ORE ||
+    tileId === TileId.COPPER_ORE ||
     tileId === TileId.IRON_ORE ||
-    tileId === TileId.GOLD_ORE
+    tileId === TileId.GOLD_ORE ||
+    tileId === TileId.DIAMOND_ORE
   ) {
     const stoneColors = ['#69717d', '#5c6470', '#78818e', '#4f5661'];
     for (let y = 0; y < grid; y++) {
@@ -132,15 +134,23 @@ function generateTileSprite(tileId: TileId): HTMLCanvasElement {
       const oreMain =
         tileId === TileId.COAL_ORE
           ? '#1e2229'
+          : tileId === TileId.COPPER_ORE
+          ? '#d96b38'
           : tileId === TileId.IRON_ORE
-          ? '#d68f5e'
-          : '#f5c542';
+          ? '#cbd5e1'
+          : tileId === TileId.GOLD_ORE
+          ? '#f5c542'
+          : '#22d3ee';
       const oreHighlight =
         tileId === TileId.COAL_ORE
           ? '#3b424f'
+          : tileId === TileId.COPPER_ORE
+          ? '#f7b281'
           : tileId === TileId.IRON_ORE
-          ? '#f0b889'
-          : '#fff099';
+          ? '#f8fafc'
+          : tileId === TileId.GOLD_ORE
+          ? '#fff099'
+          : '#cffafe';
       const spots = [
         [2, 2],
         [3, 2],
@@ -367,6 +377,75 @@ function generateTileSprite(tileId: TileId): HTMLCanvasElement {
     return canvas;
   }
 
+  if (tileId === TileId.OBSIDIAN) {
+    const obsColors = ['#181024', '#221733', '#0f0917', '#2f1f47'];
+    for (let y = 0; y < grid; y++) {
+      for (let x = 0; x < grid; x++) {
+        const r = hash2D(x, y, 717);
+        ctx.fillStyle = obsColors[Math.floor(r * obsColors.length)];
+        ctx.fillRect(x * px, y * px, px, px);
+      }
+    }
+    ctx.fillStyle = '#4c3275';
+    ctx.fillRect(2 * px, 2 * px, 2 * px, px);
+    ctx.fillRect(7 * px, 5 * px, 2 * px, px);
+    ctx.fillRect(3 * px, 9 * px, 3 * px, px);
+    ctx.fillStyle = '#6d4aa3';
+    ctx.fillRect(2 * px, 2 * px, px, px);
+    ctx.fillRect(8 * px, 5 * px, px, px);
+    return canvas;
+  }
+
+  if (tileId === TileId.LAVA) {
+    const lavaColors = ['#ea580c', '#dc2626', '#f97316', '#facc15'];
+    for (let y = 0; y < grid; y++) {
+      for (let x = 0; x < grid; x++) {
+        const r = hash2D(x, y, 818);
+        const col =
+          y === 0 && r > 0.45
+            ? '#fde047'
+            : y === 1 && r > 0.55
+            ? '#fb923c'
+            : lavaColors[Math.floor(r * 3)];
+        ctx.fillStyle = col;
+        ctx.fillRect(x * px, y * px, px, px);
+      }
+    }
+    ctx.fillStyle = '#fef08a';
+    ctx.fillRect(2 * px, 2 * px, 2 * px, px);
+    ctx.fillRect(7 * px, 6 * px, 2 * px, px);
+    return canvas;
+  }
+
+  if (
+    tileId === TileId.COPPER_BLOCK ||
+    tileId === TileId.IRON_BLOCK ||
+    tileId === TileId.GOLD_BLOCK ||
+    tileId === TileId.DIAMOND_BLOCK
+  ) {
+    const blockPal =
+      tileId === TileId.COPPER_BLOCK
+        ? { M: '#d96b38', H: '#f7b281', D: '#8c3c19' }
+        : tileId === TileId.IRON_BLOCK
+        ? { M: '#cbd5e1', H: '#f8fafc', D: '#64748b' }
+        : tileId === TileId.GOLD_BLOCK
+        ? { M: '#eab308', H: '#fef08a', D: '#a16207' }
+        : { M: '#06b6d4', H: '#cffafe', D: '#0e7490' };
+    ctx.fillStyle = blockPal.M;
+    ctx.fillRect(0, 0, size, size);
+    ctx.fillStyle = blockPal.H;
+    ctx.fillRect(0, 0, size, px);
+    ctx.fillRect(0, 0, px, size);
+    ctx.fillRect(3 * px, 3 * px, 2 * px, 2 * px);
+    ctx.fillStyle = blockPal.D;
+    ctx.fillRect(0, size - px, size, px);
+    ctx.fillRect(size - px, 0, px, size);
+    ctx.strokeStyle = blockPal.D;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(3, 3, size - 6, size - 6);
+    return canvas;
+  }
+
   return canvas;
 }
 
@@ -412,6 +491,11 @@ function generateItemSprite(itemId: ItemId, tiles: Record<TileId, HTMLCanvasElem
     chest: TileId.CHEST,
     bed: TileId.BED,
     furnace: TileId.FURNACE,
+    obsidian: TileId.OBSIDIAN,
+    copper_block: TileId.COPPER_BLOCK,
+    iron_block: TileId.IRON_BLOCK,
+    gold_block: TileId.GOLD_BLOCK,
+    diamond_block: TileId.DIAMOND_BLOCK,
   };
 
   const mappedTile = tileMap[itemId];
@@ -436,19 +520,17 @@ function generateItemSprite(itemId: ItemId, tiles: Record<TileId, HTMLCanvasElem
 
   // Matrices 12x12 escaladas x2 para ítems y herramientas
   const scale = 2;
-  if (itemId === 'wood_pickaxe' || itemId === 'stone_pickaxe' || itemId === 'iron_pickaxe') {
-    const head =
-      itemId === 'wood_pickaxe'
-        ? '#b87d44'
-        : itemId === 'stone_pickaxe'
-        ? '#94a3b8'
-        : '#e2e8f0';
-    const edge =
-      itemId === 'wood_pickaxe'
-        ? '#855326'
-        : itemId === 'stone_pickaxe'
-        ? '#64748b'
-        : '#94a3b8';
+  const pickPalettes: Partial<Record<ItemId, { head: string; edge: string }>> = {
+    wood_pickaxe: { head: '#b87d44', edge: '#855326' },
+    stone_pickaxe: { head: '#94a3b8', edge: '#64748b' },
+    copper_pickaxe: { head: '#e07a47', edge: '#a34a1f' },
+    gold_pickaxe: { head: '#facc15', edge: '#ca8a04' },
+    iron_pickaxe: { head: '#e2e8f0', edge: '#94a3b8' },
+    diamond_pickaxe: { head: '#22d3ee', edge: '#0891b2' },
+    obsidian_pickaxe: { head: '#6d4aa3', edge: '#2a1847' },
+  };
+  if (pickPalettes[itemId]) {
+    const pal = pickPalettes[itemId]!;
     drawMatrix(
       ctx,
       [
@@ -462,7 +544,7 @@ function generateItemSprite(itemId: ItemId, tiles: Record<TileId, HTMLCanvasElem
         '.S..........',
         'S...........',
       ],
-      { H: head, E: edge, S: '#7c4b23' },
+      { H: pal.head, E: pal.edge, S: '#7c4b23' },
       scale,
       0,
       2
@@ -470,9 +552,17 @@ function generateItemSprite(itemId: ItemId, tiles: Record<TileId, HTMLCanvasElem
     return canvas;
   }
 
-  if (itemId === 'wood_axe' || itemId === 'stone_axe') {
-    const head = itemId === 'wood_axe' ? '#b87d44' : '#94a3b8';
-    const edge = itemId === 'wood_axe' ? '#855326' : '#cbd5e1';
+  const axePalettes: Partial<Record<ItemId, { head: string; edge: string }>> = {
+    wood_axe: { head: '#b87d44', edge: '#855326' },
+    stone_axe: { head: '#94a3b8', edge: '#cbd5e1' },
+    copper_axe: { head: '#e07a47', edge: '#f7b281' },
+    gold_axe: { head: '#facc15', edge: '#fef08a' },
+    iron_axe: { head: '#cbd5e1', edge: '#f8fafc' },
+    diamond_axe: { head: '#22d3ee', edge: '#cffafe' },
+    obsidian_axe: { head: '#6d4aa3', edge: '#c084fc' },
+  };
+  if (axePalettes[itemId]) {
+    const pal = axePalettes[itemId]!;
     drawMatrix(
       ctx,
       [
@@ -486,7 +576,7 @@ function generateItemSprite(itemId: ItemId, tiles: Record<TileId, HTMLCanvasElem
         '..S.........',
         '.S..........',
       ],
-      { H: head, E: edge, S: '#7c4b23' },
+      { H: pal.head, E: pal.edge, S: '#7c4b23' },
       scale,
       0,
       2
@@ -494,28 +584,17 @@ function generateItemSprite(itemId: ItemId, tiles: Record<TileId, HTMLCanvasElem
     return canvas;
   }
 
-  if (
-    itemId === 'wood_sword' ||
-    itemId === 'stone_sword' ||
-    itemId === 'iron_sword' ||
-    itemId === 'gold_sword'
-  ) {
-    const blade =
-      itemId === 'wood_sword'
-        ? '#b87d44'
-        : itemId === 'stone_sword'
-        ? '#94a3b8'
-        : itemId === 'iron_sword'
-        ? '#e2e8f0'
-        : '#fbbf24';
-    const shine =
-      itemId === 'wood_sword'
-        ? '#d99e62'
-        : itemId === 'stone_sword'
-        ? '#cbd5e1'
-        : itemId === 'iron_sword'
-        ? '#ffffff'
-        : '#fef08a';
+  const swordPalettes: Partial<Record<ItemId, { blade: string; shine: string; guard: string }>> = {
+    wood_sword: { blade: '#b87d44', shine: '#d99e62', guard: '#64748b' },
+    stone_sword: { blade: '#94a3b8', shine: '#cbd5e1', guard: '#475569' },
+    copper_sword: { blade: '#e07a47', shine: '#f7b281', guard: '#78350f' },
+    gold_sword: { blade: '#fbbf24', shine: '#fef08a', guard: '#b45309' },
+    iron_sword: { blade: '#cbd5e1', shine: '#ffffff', guard: '#475569' },
+    diamond_sword: { blade: '#06b6d4', shine: '#cffafe', guard: '#0e7490' },
+    obsidian_sword: { blade: '#4c1d95', shine: '#e879f9', guard: '#1e1b4b' },
+  };
+  if (swordPalettes[itemId]) {
+    const pal = swordPalettes[itemId]!;
     drawMatrix(
       ctx,
       [
@@ -529,7 +608,7 @@ function generateItemSprite(itemId: ItemId, tiles: Record<TileId, HTMLCanvasElem
         '..HGG.......',
         '.H..........',
       ],
-      { B: blade, S: shine, G: '#64748b', H: '#6b3e1b' },
+      { B: pal.blade, S: pal.shine, G: pal.guard, H: '#6b3e1b' },
       scale,
       0,
       2
@@ -537,13 +616,36 @@ function generateItemSprite(itemId: ItemId, tiles: Record<TileId, HTMLCanvasElem
     return canvas;
   }
 
-  if (itemId === 'coal' || itemId === 'iron_ore' || itemId === 'gold_ore') {
+  if (
+    itemId === 'coal' ||
+    itemId === 'copper_ore' ||
+    itemId === 'iron_ore' ||
+    itemId === 'gold_ore'
+  ) {
     const main =
-      itemId === 'coal' ? '#1e222a' : itemId === 'iron_ore' ? '#d48a59' : '#f5c038';
+      itemId === 'coal'
+        ? '#1e222a'
+        : itemId === 'copper_ore'
+        ? '#d96b38'
+        : itemId === 'iron_ore'
+        ? '#cbd5e1'
+        : '#f5c038';
     const hi =
-      itemId === 'coal' ? '#444c5c' : itemId === 'iron_ore' ? '#f2ba91' : '#fff3a1';
+      itemId === 'coal'
+        ? '#444c5c'
+        : itemId === 'copper_ore'
+        ? '#f7b281'
+        : itemId === 'iron_ore'
+        ? '#ffffff'
+        : '#fff3a1';
     const dark =
-      itemId === 'coal' ? '#0f1116' : itemId === 'iron_ore' ? '#8c512c' : '#b88214';
+      itemId === 'coal'
+        ? '#0f1116'
+        : itemId === 'copper_ore'
+        ? '#8c3c19'
+        : itemId === 'iron_ore'
+        ? '#64748b'
+        : '#b88214';
     drawMatrix(
       ctx,
       [
@@ -555,6 +657,48 @@ function generateItemSprite(itemId: ItemId, tiles: Record<TileId, HTMLCanvasElem
         '...DDDD...',
       ],
       { M: main, H: hi, D: dark },
+      scale,
+      2,
+      5
+    );
+    return canvas;
+  }
+
+  if (itemId === 'copper_ingot' || itemId === 'iron_ingot' || itemId === 'gold_ingot') {
+    const pal =
+      itemId === 'copper_ingot'
+        ? { M: '#d96b38', H: '#f7b281', D: '#8c3c19' }
+        : itemId === 'iron_ingot'
+        ? { M: '#cbd5e1', H: '#ffffff', D: '#64748b' }
+        : { M: '#eab308', H: '#fef08a', D: '#a16207' };
+    drawMatrix(
+      ctx,
+      [
+        '..HHHHHH..',
+        '.HHMMMMMH.',
+        '.MMMMMMMD.',
+        '.DDDDDDDD.',
+      ],
+      pal,
+      scale,
+      2,
+      7
+    );
+    return canvas;
+  }
+
+  if (itemId === 'diamond') {
+    drawMatrix(
+      ctx,
+      [
+        '..HHHHHH..',
+        '.HHMMMMMD.',
+        '.HMMMMDDD.',
+        '..MMDDDD..',
+        '...MDDD...',
+        '....DD....',
+      ],
+      { M: '#06b6d4', H: '#cffafe', D: '#0e7490' },
       scale,
       2,
       5
@@ -1304,53 +1448,7 @@ export function getSpriteAtlas(): SpriteAtlas {
     }
   }
 
-  const allItemIds: ItemId[] = [
-    'dirt',
-    'stone',
-    'cobble',
-    'wood',
-    'planks',
-    'torch',
-    'workbench',
-    'chest',
-    'bed',
-    'furnace',
-    'coal',
-    'iron_ore',
-    'gold_ore',
-    'gel',
-    'apple',
-    'berries',
-    'raw_meat',
-    'cooked_meat',
-    'bread',
-    'leather',
-    'feather',
-    'sapling',
-    'fiber',
-    'healing_potion',
-    'wood_pickaxe',
-    'stone_pickaxe',
-    'iron_pickaxe',
-    'wood_axe',
-    'stone_axe',
-    'wood_sword',
-    'stone_sword',
-    'iron_sword',
-    'gold_sword',
-    'wood_helmet',
-    'wood_chestplate',
-    'wood_boots',
-    'leather_helmet',
-    'leather_chestplate',
-    'leather_boots',
-    'iron_helmet',
-    'iron_chestplate',
-    'iron_boots',
-    'gold_helmet',
-    'gold_chestplate',
-    'gold_boots',
-  ];
+  const allItemIds = Object.keys(ITEM_DEFS) as ItemId[];
 
   const items = {} as Record<ItemId, HTMLCanvasElement>;
   const itemDataUrls = {} as Record<ItemId, string>;

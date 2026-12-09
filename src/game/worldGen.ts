@@ -196,27 +196,106 @@ export function generateWorld(seed = Math.floor(Math.random() * 1_000_000)): Gen
   };
 
   // Carbón (abundante en piedra superior y media)
-  for (let i = 0; i < 110; i++) {
+  for (let i = 0; i < 105; i++) {
     const x = 4 + Math.floor(rand() * (WORLD_WIDTH - 8));
-    const minY = surfaceHeights[x] + 8;
-    const y = minY + Math.floor(rand() * (WORLD_HEIGHT - 6 - minY));
+    const minY = surfaceHeights[x] + 7;
+    const y = minY + Math.floor(rand() * Math.max(1, WORLD_HEIGHT - 6 - minY));
     placeOreVein(x, y, TileId.COAL_ORE, 4 + Math.floor(rand() * 5));
   }
 
-  // Hierro (profundidad media-baja)
-  for (let i = 0; i < 85; i++) {
+  // Cobre (capas superficiales-medias)
+  for (let i = 0; i < 95; i++) {
     const x = 4 + Math.floor(rand() * (WORLD_WIDTH - 8));
-    const minY = surfaceHeights[x] + 18;
-    const y = minY + Math.floor(rand() * (WORLD_HEIGHT - 6 - minY));
+    const minY = surfaceHeights[x] + 10;
+    const maxY = Math.max(minY + 4, WORLD_HEIGHT - 14);
+    const y = minY + Math.floor(rand() * (maxY - minY));
+    placeOreVein(x, y, TileId.COPPER_ORE, 3 + Math.floor(rand() * 4));
+  }
+
+  // Hierro (profundidad media-baja)
+  for (let i = 0; i < 82; i++) {
+    const x = 4 + Math.floor(rand() * (WORLD_WIDTH - 8));
+    const minY = surfaceHeights[x] + 20;
+    const y = minY + Math.floor(rand() * Math.max(1, WORLD_HEIGHT - 6 - minY));
     placeOreVein(x, y, TileId.IRON_ORE, 3 + Math.floor(rand() * 4));
   }
 
   // Oro (profundo)
-  for (let i = 0; i < 48; i++) {
+  for (let i = 0; i < 50; i++) {
     const x = 4 + Math.floor(rand() * (WORLD_WIDTH - 8));
-    const minY = Math.min(WORLD_HEIGHT - 12, surfaceHeights[x] + 40);
-    const y = minY + Math.floor(rand() * (WORLD_HEIGHT - 5 - minY));
+    const minY = Math.min(WORLD_HEIGHT - 14, surfaceHeights[x] + 35);
+    const y = minY + Math.floor(rand() * Math.max(1, WORLD_HEIGHT - 5 - minY));
     placeOreVein(x, y, TileId.GOLD_ORE, 2 + Math.floor(rand() * 4));
+  }
+
+  // Diamante (capas más profundas, vetas raras)
+  for (let i = 0; i < 28; i++) {
+    const x = 4 + Math.floor(rand() * (WORLD_WIDTH - 8));
+    const minY = Math.min(WORLD_HEIGHT - 10, surfaceHeights[x] + 50);
+    const y = minY + Math.floor(rand() * Math.max(1, WORLD_HEIGHT - 4 - minY));
+    placeOreVein(x, y, TileId.DIAMOND_ORE, 2 + Math.floor(rand() * 3));
+  }
+
+  // 4b. Bolsas profundas de Lava con vetas y bordes de Obsidiana adyacentes
+  const lavaPoolCount = 7;
+  for (let p = 0; p < lavaPoolCount; p++) {
+    const sectorMin = 10 + Math.floor((p * (WORLD_WIDTH - 20)) / lavaPoolCount);
+    const sectorMax = 10 + Math.floor(((p + 1) * (WORLD_WIDTH - 20)) / lavaPoolCount) - 8;
+    const lx = sectorMin + Math.floor(rand() * Math.max(1, sectorMax - sectorMin));
+    const minLavaY = Math.max(surfaceHeights[lx] + 46, WORLD_HEIGHT - 28);
+    const ly = Math.min(WORLD_HEIGHT - 7, minLavaY + Math.floor(rand() * 14));
+    const halfW = 2 + Math.floor(rand() * 3); // ancho total 5..9
+    const poolDepth = 2 + Math.floor(rand() * 2); // profundidad 2..3
+
+    // Cavidad de aire sobre el pozo + líquido de lava contenido en cuenca de obsidiana
+    for (let dx = -halfW - 1; dx <= halfW + 1; dx++) {
+      const tx = lx + dx;
+      if (tx <= 2 || tx >= WORLD_WIDTH - 3) continue;
+      const isOuterWall = Math.abs(dx) === halfW + 1;
+
+      // Techo y aire sobre la lava
+      for (let dy = -3; dy < 0; dy++) {
+        const ty = ly + dy;
+        if (ty <= surfaceHeights[tx] + 10) continue;
+        if (!isOuterWall && tiles[idx(tx, ty)] !== TileId.BEDROCK) {
+          tiles[idx(tx, ty)] = TileId.AIR;
+          walls[idx(tx, ty)] = WallId.STONE;
+        }
+      }
+
+      // Cuenca de lava y bordes laterales/inferiores de obsidiana
+      for (let dy = 0; dy <= poolDepth; dy++) {
+        const ty = ly + dy;
+        if (ty >= WORLD_HEIGHT - 2) continue;
+        if (isOuterWall || dy === poolDepth) {
+          if (tiles[idx(tx, ty)] !== TileId.BEDROCK) {
+            tiles[idx(tx, ty)] = TileId.OBSIDIAN;
+            walls[idx(tx, ty)] = WallId.STONE;
+          }
+        } else {
+          tiles[idx(tx, ty)] = TileId.LAVA;
+          walls[idx(tx, ty)] = WallId.STONE;
+        }
+      }
+    }
+
+    // Vetas extra de obsidiana enfriada tocando los bordes de la bolsa de lava
+    for (let v = 0; v < 4; v++) {
+      const side = v % 2 === 0 ? -halfW - 1 : halfW + 1;
+      let vx = lx + side;
+      let vy = ly + Math.floor(rand() * poolDepth);
+      const len = 3 + Math.floor(rand() * 4);
+      for (let step = 0; step < len; step++) {
+        if (vx > 2 && vx < WORLD_WIDTH - 3 && vy > surfaceHeights[vx] + 12 && vy < WORLD_HEIGHT - 3) {
+          const cur = tiles[idx(vx, vy)];
+          if (cur === TileId.STONE || cur === TileId.COAL_ORE || cur === TileId.IRON_ORE) {
+            tiles[idx(vx, vy)] = TileId.OBSIDIAN;
+          }
+        }
+        vx += side > 0 ? (rand() < 0.7 ? 1 : 0) : (rand() < 0.7 ? -1 : 0);
+        vy += rand() < 0.5 ? 1 : -1;
+      }
+    }
   }
 
   // 5. Árboles en la superficie
@@ -262,8 +341,10 @@ export function generateWorld(seed = Math.floor(Math.random() * 1_000_000)): Gen
     { itemId: 'bread', min: 2, max: 4, chance: 0.8 },
     { itemId: 'berries', min: 3, max: 7, chance: 0.65 },
     { itemId: 'coal', min: 4, max: 10, chance: 0.75 },
+    { itemId: 'copper_ore', min: 3, max: 7, chance: 0.7 },
     { itemId: 'iron_ore', min: 3, max: 8, chance: 0.65 },
     { itemId: 'gold_ore', min: 2, max: 5, chance: 0.4 },
+    { itemId: 'diamond', min: 1, max: 2, chance: 0.2 },
     { itemId: 'healing_potion', min: 1, max: 2, chance: 0.55 },
     { itemId: 'stone_pickaxe', min: 1, max: 1, chance: 0.35 },
   ];

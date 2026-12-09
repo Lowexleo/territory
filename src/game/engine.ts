@@ -14,6 +14,7 @@ import {
   EquippedArmor,
   FloatingText,
   HOTBAR_SIZE,
+  HORROR_ENEMY_CONFIG,
   HorrorEnemyKind,
   HudSnapshot,
   INVENTORY_SIZE,
@@ -32,6 +33,9 @@ import {
   WORLD_HEIGHT,
   WORLD_WIDTH,
   WallId,
+  getForgedWeaponDamage,
+  getSlotAxePower,
+  getSlotMeleeDamage,
 } from './types';
 import { generateWorld } from './worldGen';
 
@@ -162,6 +166,8 @@ export class GameEngine {
   private autoSaveTimer = 0;
   private regenTimer = 0;
   private hintCooldown = 0;
+  private playerBurnTimer = 0;
+  private playerLavaCooldown = 0;
 
   // Callbacks
   private onHudUpdate: (snapshot: HudSnapshot) => void;
@@ -236,6 +242,8 @@ export class GameEngine {
     this.collapseQueue = [];
     this.plantedSaplings = [];
     this.foodCooldown = 0;
+    this.playerBurnTimer = 0;
+    this.playerLavaCooldown = 0;
     this.timeOfDay = 0.38;
     this.dayCount = 1;
     this.lightDirty = true;
@@ -253,6 +261,8 @@ export class GameEngine {
     this.player.vy = 0;
     this.player.hp = this.player.maxHp;
     this.player.invulnTimer = 1.5;
+    this.playerBurnTimer = 0;
+    this.playerLavaCooldown = 0;
     this.enemies = this.enemies.filter((e) => {
       const dx = e.x - this.player.x;
       const dy = e.y - this.player.y;
@@ -433,6 +443,8 @@ export class GameEngine {
 
         if (tile === TileId.TORCH) {
           pushLight(x, y, 14);
+        } else if (tile === TileId.LAVA) {
+          pushLight(x, y, 13);
         } else if (tile === TileId.FURNACE) {
           pushLight(x, y, 11);
         }
@@ -441,6 +453,7 @@ export class GameEngine {
           if (
             tile === TileId.AIR ||
             tile === TileId.TORCH ||
+            tile === TileId.LAVA ||
             tile === TileId.WORKBENCH ||
             tile === TileId.CHEST ||
             tile === TileId.BED ||
@@ -680,7 +693,7 @@ export class GameEngine {
     return total;
   }
 
-  public addItem(itemId: ItemId, count: number): number {
+  public addItem(itemId: ItemId, count: number, atk?: number): number {
     let remaining = count;
     const def = ITEM_DEFS[itemId];
 
@@ -701,6 +714,11 @@ export class GameEngine {
       const add = def.stackable ? Math.min(remaining, MAX_STACK) : 1;
       empty.itemId = itemId;
       empty.count = add;
+      if (!def.stackable && atk !== undefined) {
+        empty.atk = atk;
+      } else {
+        delete empty.atk;
+      }
       remaining -= add;
     }
 
@@ -769,13 +787,29 @@ export class GameEngine {
     for (const ing of recipe.ingredients) {
       this.consumeItem(ing.itemId, ing.count);
     }
-    const added = this.addItem(recipe.result, recipe.resultCount);
+
+    const resultDef = ITEM_DEFS[recipe.result];
+    const forgedAtk =
+      resultDef.category === 'sword' || resultDef.category === 'axe'
+        ? getForgedWeaponDamage(resultDef)
+        : undefined;
+
+    const added = this.addItem(recipe.result, recipe.resultCount, forgedAtk);
     if (added < recipe.resultCount) {
       this.spawnDroppedItem(
         recipe.result,
         recipe.resultCount - added,
         this.player.x + this.player.width / 2,
-        this.player.y
+        this.player.y,
+        forgedAtk
+      );
+    }
+    if (forgedAtk !== undefined) {
+      this.addFloatingText(
+        this.player.x + this.player.width / 2,
+        this.player.y - 14,
+        `Forjado: ${forgedAtk} ATK`,
+        '#38bdf8'
       );
     }
     soundEngine.playCraft();
@@ -838,6 +872,7 @@ export class GameEngine {
       if (slotA.count <= 0) {
         slotA.itemId = null;
         slotA.count = 0;
+        slotA.atk = undefined;
       }
     } else {
       const temp = { ...slotA };
@@ -901,6 +936,7 @@ export class GameEngine {
         const add = def.stackable ? Math.min(remaining, MAX_STACK) : 1;
         dst.itemId = src.itemId;
         dst.count = add;
+        dst.atk = !def.stackable ? src.atk : undefined;
         remaining -= add;
       }
     }
@@ -910,6 +946,7 @@ export class GameEngine {
       if (src.count <= 0) {
         src.itemId = null;
         src.count = 0;
+        src.atk = undefined;
       }
       soundEngine.playChest();
       this.saveToStorage();
@@ -923,12 +960,13 @@ export class GameEngine {
     const src = chest[chestIdx];
     if (!src.itemId || src.count <= 0) return;
 
-    const moved = this.addItem(src.itemId, src.count);
+    const moved = this.addItem(src.itemId, src.count, src.atk);
     if (moved > 0) {
       src.count -= moved;
       if (src.count <= 0) {
         src.itemId = null;
         src.count = 0;
+        src.atk = undefined;
       }
       soundEngine.playChest();
       this.saveToStorage();
@@ -1245,9 +1283,11 @@ export class GameEngine {
     this.miningTileX = -1;
     this.miningTileY = -1;
 
+    const activeSlot = this.inventory[this.selectedSlot];
     this.currentSwingId += 1;
     this.activeSwingIsMelee = true;
-    this.activeSwingDamage = itemDef.meleeDamage ?? itemDef.power ?? 12;
+    this.activeSwingDamage =
+      getSlotMeleeDamage(activeSlot) || itemDef.meleeDamage || itemDef.power || 12;
     this.activeSwingKnockback = itemDef.knockback ?? 230;
 
     this.player.swingAimAngle = this.player.aimAngle;
@@ -1585,8 +1625,11 @@ export class GameEngine {
 
     const getTilePriority = (tile: TileId): number => {
       switch (tile) {
+        case TileId.DIAMOND_ORE:
+        case TileId.OBSIDIAN:
         case TileId.GOLD_ORE:
         case TileId.IRON_ORE:
+        case TileId.COPPER_ORE:
         case TileId.COAL_ORE:
           return 125;
         case TileId.CHEST:
@@ -1598,6 +1641,10 @@ export class GameEngine {
         case TileId.STONE:
         case TileId.COBBLE:
         case TileId.PLANKS:
+        case TileId.COPPER_BLOCK:
+        case TileId.IRON_BLOCK:
+        case TileId.GOLD_BLOCK:
+        case TileId.DIAMOND_BLOCK:
           return 90;
         case TileId.GRASS:
         case TileId.DIRT:
@@ -1619,7 +1666,7 @@ export class GameEngine {
         if (cx < 0 || cx >= WORLD_WIDTH || cy < 0 || cy >= WORLD_HEIGHT) continue;
 
         const tile = this.getTile(cx, cy);
-        if (tile === TileId.AIR || tile === TileId.BEDROCK) continue;
+        if (tile === TileId.AIR || tile === TileId.BEDROCK || tile === TileId.LAVA) continue;
 
         const tcx = cx * TILE_SIZE + TILE_SIZE / 2;
         const tcy = cy * TILE_SIZE + TILE_SIZE / 2;
@@ -1720,11 +1767,25 @@ export class GameEngine {
     }
   }
 
-  private spawnDroppedItem(itemId: ItemId, count: number, x: number, y: number) {
+  private isOverlappingLava(box: { x: number; y: number; width: number; height: number }): boolean {
+    const minTx = Math.floor(box.x / TILE_SIZE);
+    const maxTx = Math.floor((box.x + box.width - 0.01) / TILE_SIZE);
+    const minTy = Math.floor(box.y / TILE_SIZE);
+    const maxTy = Math.floor((box.y + box.height - 0.01) / TILE_SIZE);
+    for (let ty = minTy; ty <= maxTy; ty++) {
+      for (let tx = minTx; tx <= maxTx; tx++) {
+        if (this.getTile(tx, ty) === TileId.LAVA) return true;
+      }
+    }
+    return false;
+  }
+
+  private spawnDroppedItem(itemId: ItemId, count: number, x: number, y: number, atk?: number) {
     this.droppedItems.push({
       id: this.nextEntityId++,
       itemId,
       count,
+      atk,
       x: x - 8,
       y: y - 8,
       vx: (Math.random() - 0.5) * 90,
@@ -1793,6 +1854,8 @@ export class GameEngine {
       }
     }
     if (this.player.invulnTimer > 0) this.player.invulnTimer = Math.max(0, this.player.invulnTimer - dt);
+    if (this.playerBurnTimer > 0) this.playerBurnTimer = Math.max(0, this.playerBurnTimer - dt);
+    if (this.playerLavaCooldown > 0) this.playerLavaCooldown = Math.max(0, this.playerLavaCooldown - dt);
 
     // Actualizar pulsos de bloques, colapso en cascada de árboles y crecimiento de retoños
     this.updateEnvironmentProcesses(dt);
@@ -1841,6 +1904,52 @@ export class GameEngine {
     // Gravedad + colisión del jugador
     this.player.vy = Math.min(640, this.player.vy + 1220 * dt);
     this.moveWithCollision(this.player, dt);
+
+    // Contacto con Lava: 5 de daño por tick, partículas de chispas/humo y tinte de quemadura
+    if (this.isOverlappingLava(this.player)) {
+      this.player.vx *= Math.pow(0.32, dt);
+      if (this.player.vy > 140) {
+        this.player.vy *= Math.pow(0.24, dt);
+      }
+      if (
+        (this.keys.has('Space') || this.keys.has('KeyW') || this.keys.has('ArrowUp') || this.touchJumpHeld) &&
+        this.player.vy > -260
+      ) {
+        this.player.vy = -315;
+      }
+      if (Math.random() < dt * 24) {
+        const px = this.player.x + Math.random() * this.player.width;
+        const py = this.player.y + this.player.height - 4;
+        this.particles.push({
+          x: px,
+          y: py,
+          vx: (Math.random() - 0.5) * 70,
+          vy: -45 - Math.random() * 85,
+          life: 0.35 + Math.random() * 0.25,
+          maxLife: 0.6,
+          color: Math.random() < 0.65 ? '#f97316' : '#475569',
+          size: 3,
+        });
+      }
+      if (this.playerLavaCooldown <= 0) {
+        const pcx = this.player.x + this.player.width / 2;
+        const pcy = this.player.y + this.player.height / 2;
+        this.playerLavaCooldown = 0.45;
+        this.playerBurnTimer = 0.42;
+        this.player.hp = Math.max(0, this.player.hp - 5);
+        this.cameraShakeIntensity = 2.4;
+        this.cameraShakeTimer = 0.09;
+        soundEngine.playLavaBurn();
+        this.spawnBurstParticles(pcx, pcy, '#f97316', 9);
+        this.spawnBurstParticles(pcx, pcy - 6, '#334155', 5);
+        this.addFloatingText(pcx, this.player.y - 10, '-5', '#fb923c');
+        this.emitHudSnapshot();
+        if (this.player.hp <= 0) {
+          this.onGameOver();
+          return;
+        }
+      }
+    }
 
     // Minería / ataque mantenido con clic izquierdo
     this.updateMiningAndCombat(dt);
@@ -1931,7 +2040,7 @@ export class GameEngine {
     }
 
     const tile = this.getTile(tx, ty);
-    if (tile === TileId.AIR || tile === TileId.BEDROCK) {
+    if (tile === TileId.AIR || tile === TileId.BEDROCK || tile === TileId.LAVA) {
       this.miningProgress = 0;
       return;
     }
@@ -1945,21 +2054,26 @@ export class GameEngine {
     if (tileDef.preferredTool === 'pickaxe' && toolTier < tileDef.requiredTier) {
       if (this.hintCooldown <= 0) {
         this.hintCooldown = 1.2;
-        this.addFloatingText(
-          tx * TILE_SIZE + 12,
-          ty * TILE_SIZE,
-          tileDef.requiredTier >= 2 ? 'Requiere Pico de Piedra' : 'Requiere Pico',
-          '#f87171'
-        );
+        const msg =
+          tileDef.requiredTier >= 4
+            ? 'Requiere Pico de Diamante'
+            : tileDef.requiredTier === 3
+            ? 'Requiere Pico de Hierro/Oro'
+            : tileDef.requiredTier === 2
+            ? 'Requiere Pico de Piedra/Cobre'
+            : 'Requiere Pico';
+        this.addFloatingText(tx * TILE_SIZE + 12, ty * TILE_SIZE, msg, '#f87171');
       }
       this.miningProgress = 0;
       return;
     }
 
-    // Calcular velocidad según herramienta
+    // Calcular velocidad según herramienta (las Hachas usan su valor escalado de daño/poder)
     let speed = 1.0;
     if (itemDef) {
-      if (itemDef.category === tileDef.preferredTool) {
+      if (itemDef.category === 'axe' && tileDef.preferredTool === 'axe') {
+        speed = getSlotAxePower(activeSlot);
+      } else if (itemDef.category === tileDef.preferredTool) {
         speed = itemDef.power ?? 1.5;
       } else if (itemDef.category === 'pickaxe' || itemDef.category === 'axe') {
         speed = 1.15;
@@ -2042,9 +2156,12 @@ export class GameEngine {
       return Math.random() < 0.5 ? '#854d27' : '#a16207';
     }
     if (tile === TileId.BED) return '#ef4444';
-    if (tile === TileId.FURNACE) return '#fb923c';
-    if (tile === TileId.GOLD_ORE) return '#facc15';
-    if (tile === TileId.IRON_ORE) return '#fb923c';
+    if (tile === TileId.FURNACE || tile === TileId.LAVA) return '#fb923c';
+    if (tile === TileId.DIAMOND_ORE || tile === TileId.DIAMOND_BLOCK) return '#22d3ee';
+    if (tile === TileId.OBSIDIAN) return '#7e22ce';
+    if (tile === TileId.COPPER_ORE || tile === TileId.COPPER_BLOCK) return '#e07a47';
+    if (tile === TileId.GOLD_ORE || tile === TileId.GOLD_BLOCK) return '#facc15';
+    if (tile === TileId.IRON_ORE || tile === TileId.IRON_BLOCK) return '#e2e8f0';
     if (tile === TileId.COAL_ORE) return '#334155';
     return '#94a3b8';
   }
@@ -2068,7 +2185,7 @@ export class GameEngine {
 
   private breakTile(tx: number, ty: number, triggerCascade = true) {
     const tile = this.getTile(tx, ty);
-    if (tile === TileId.AIR || tile === TileId.BEDROCK) return;
+    if (tile === TileId.AIR || tile === TileId.BEDROCK || tile === TileId.LAVA) return;
     const tileDef = TILE_DEFS[tile];
 
     this.setTile(tx, ty, TileId.AIR);
@@ -2085,7 +2202,7 @@ export class GameEngine {
       if (slots) {
         for (const s of slots) {
           if (s.itemId && s.count > 0) {
-            this.spawnDroppedItem(s.itemId, s.count, cx, cy);
+            this.spawnDroppedItem(s.itemId, s.count, cx, cy, s.atk);
           }
         }
         delete this.chests[key];
@@ -2097,13 +2214,20 @@ export class GameEngine {
       }
     }
 
-    // Micro-sacudido de cámara al romper bloques duros (piedra/minerales)
+    // Micro-sacudido de cámara al romper bloques duros (piedra/minerales/obsidiana)
     if (
       tile === TileId.STONE ||
       tile === TileId.COBBLE ||
       tile === TileId.COAL_ORE ||
+      tile === TileId.COPPER_ORE ||
       tile === TileId.IRON_ORE ||
-      tile === TileId.GOLD_ORE
+      tile === TileId.GOLD_ORE ||
+      tile === TileId.DIAMOND_ORE ||
+      tile === TileId.OBSIDIAN ||
+      tile === TileId.COPPER_BLOCK ||
+      tile === TileId.IRON_BLOCK ||
+      tile === TileId.GOLD_BLOCK ||
+      tile === TileId.DIAMOND_BLOCK
     ) {
       this.cameraShakeIntensity = 1.9;
       this.cameraShakeTimer = 0.08;
@@ -2333,7 +2457,7 @@ export class GameEngine {
       }
 
       if (drop.age > 0.18 && dist < 24) {
-        const picked = this.addItem(drop.itemId, drop.count);
+        const picked = this.addItem(drop.itemId, drop.count, drop.atk);
         if (picked > 0) {
           soundEngine.playPickup();
           drop.count -= picked;
@@ -2428,13 +2552,32 @@ export class GameEngine {
         }
       }
 
+      if ((animal.burnTimer ?? 0) > 0) animal.burnTimer = Math.max(0, (animal.burnTimer ?? 0) - dt);
+      if ((animal.lavaCooldown ?? 0) > 0) animal.lavaCooldown = Math.max(0, (animal.lavaCooldown ?? 0) - dt);
+
       animal.vy = Math.min(580, animal.vy + 1150 * dt);
       this.moveWithCollision(animal, dt);
+
+      if (this.isOverlappingLava(animal)) {
+        animal.vx *= Math.pow(0.35, dt);
+        if (animal.vy > 130) animal.vy *= Math.pow(0.3, dt);
+        if ((animal.lavaCooldown ?? 0) <= 0) {
+          const acx = animal.x + animal.width / 2;
+          const acy = animal.y + animal.height / 2;
+          animal.lavaCooldown = 0.5;
+          animal.burnTimer = 0.4;
+          animal.hp -= 5;
+          animal.hitFlash = 0.08;
+          this.spawnBurstParticles(acx, acy, '#f97316', 5);
+          this.addFloatingText(acx, animal.y - 8, '-5', '#fb923c');
+        }
+      }
     }
 
+    this.cleanupDeadAnimals();
     this.animals = this.animals.filter((a) => {
       const dist = Math.hypot(a.x - pcx, a.y - pcy);
-      return dist < 1200;
+      return a.hp > 0 && dist < 1200;
     });
   }
 
@@ -2520,6 +2663,8 @@ export class GameEngine {
         if (
           tile === TileId.AIR ||
           tile === TileId.BEDROCK ||
+          tile === TileId.OBSIDIAN ||
+          tile === TileId.LAVA ||
           tile === TileId.CHEST ||
           tile === TileId.BED ||
           tile === TileId.FURNACE ||
@@ -2659,7 +2804,7 @@ export class GameEngine {
           if ((enemy.swingTimer ?? 0) > 0) {
             enemy.swingTimer = Math.max(0, (enemy.swingTimer ?? 0) - dt);
           }
-          // Ataque de espada colosal de amplio alcance (20 base + 10 corte = 30 bruto)
+          // Ataque de espada colosal de amplio alcance (10 de daño base equilibrado)
           if (distToPlayer <= 80 && (enemy.attackCooldown ?? 0) <= 0) {
             enemy.swingDuration = 0.34;
             enemy.swingTimer = 0.34;
@@ -2670,7 +2815,7 @@ export class GameEngine {
             this.cameraShakeTimer = 0.14;
 
             if (this.player.invulnTimer <= 0) {
-              const slashDmg = enemy.damage + (enemy.bonusSwordDamage ?? 10);
+              const slashDmg = enemy.damage + (enemy.bonusSwordDamage ?? 0);
               const knockDir = pcx >= ecx ? 1 : -1;
               this.applyPlayerDamage(slashDmg, enemy.kind, knockDir, 330, -270);
               if (this.player.hp <= 0) return;
@@ -2738,11 +2883,41 @@ export class GameEngine {
         }
       }
 
+      if ((enemy.burnTimer ?? 0) > 0) enemy.burnTimer = Math.max(0, (enemy.burnTimer ?? 0) - dt);
+      if ((enemy.lavaCooldown ?? 0) > 0) enemy.lavaCooldown = Math.max(0, (enemy.lavaCooldown ?? 0) - dt);
+
       enemy.vy = Math.min(600, enemy.vy + 1150 * dt);
       this.moveWithCollision(enemy, dt);
 
+      // Daño por contacto con Lava en enemigos (5 por tick)
+      if (this.isOverlappingLava(enemy)) {
+        enemy.vx *= Math.pow(0.35, dt);
+        if (enemy.vy > 130) enemy.vy *= Math.pow(0.3, dt);
+        if (Math.random() < dt * 14) {
+          this.particles.push({
+            x: enemy.x + Math.random() * enemy.width,
+            y: enemy.y + enemy.height - 4,
+            vx: (Math.random() - 0.5) * 60,
+            vy: -40 - Math.random() * 60,
+            life: 0.3,
+            maxLife: 0.45,
+            color: '#fb923c',
+            size: 3,
+          });
+        }
+        if ((enemy.lavaCooldown ?? 0) <= 0) {
+          enemy.lavaCooldown = 0.5;
+          enemy.burnTimer = 0.4;
+          enemy.hp -= 5;
+          enemy.hitFlash = 0.08;
+          this.spawnBurstParticles(ecx, ecy, '#f97316', 5);
+          this.addFloatingText(ecx, enemy.y - 8, '-5', '#fb923c');
+        }
+      }
+
       // Colisión por contacto con el jugador
       if (
+        enemy.hp > 0 &&
         enemy.kind !== 'explosive_zombie' &&
         this.player.invulnTimer <= 0 &&
         enemy.x < this.player.x + this.player.width &&
@@ -2758,6 +2933,7 @@ export class GameEngine {
       }
     }
 
+    this.cleanupDeadEnemies();
     if (explodedAny) {
       this.cleanupDeadEnemies();
     }
@@ -2849,7 +3025,7 @@ export class GameEngine {
         fuseDuration: 0.75,
       });
     } else if (kind === 'shadow_stalker' || kind === 'colossus_reaper') {
-      const isReaper = kind === 'colossus_reaper';
+      const cfg = HORROR_ENEMY_CONFIG[kind];
       this.enemies.push({
         id: this.nextEntityId++,
         kind,
@@ -2858,12 +3034,12 @@ export class GameEngine {
         y: pick.y * TILE_SIZE - 26,
         vx: 0,
         vy: 0,
-        width: isReaper ? 24 : 22,
-        height: isReaper ? 50 : 48,
-        hp: 250,
-        maxHp: 250,
-        damage: 20,
-        bonusSwordDamage: isReaper ? 10 : 0,
+        width: cfg.width,
+        height: cfg.height,
+        hp: cfg.maxHp,
+        maxHp: cfg.maxHp,
+        damage: cfg.damage,
+        bonusSwordDamage: cfg.bonusSwordDamage,
         onGround: false,
         jumpCooldown: 0,
         hitFlash: 0,
@@ -3013,12 +3189,21 @@ export class GameEngine {
             ctx.drawImage(this.atlas.tiles[tile], px, py);
           }
 
-          // Halo cálido de antorcha y horno
-          if (tile === TileId.TORCH || tile === TileId.FURNACE) {
+          // Halo cálido de antorcha, horno y lava incandescente
+          if (tile === TileId.TORCH || tile === TileId.FURNACE || tile === TileId.LAVA) {
             const flicker = 0.85 + Math.sin(nowSec * 12 + tx * 3) * 0.15;
-            const radius = tile === TileId.TORCH ? 64 * flicker : 52 * flicker;
+            if (tile === TileId.LAVA) {
+              const shimmer = 0.14 + Math.sin(nowSec * 5 + tx * 1.7 + ty) * 0.08;
+              ctx.fillStyle = `rgba(253, 224, 71, ${shimmer.toFixed(2)})`;
+              ctx.fillRect(px, py, TILE_SIZE, 4);
+            }
+            const radius =
+              tile === TileId.TORCH ? 64 * flicker : tile === TileId.LAVA ? 58 * flicker : 52 * flicker;
             const grad = ctx.createRadialGradient(px + 12, py + 10, 2, px + 12, py + 12, radius);
-            grad.addColorStop(0, 'rgba(255, 190, 80, 0.35)');
+            grad.addColorStop(
+              0,
+              tile === TileId.LAVA ? 'rgba(249, 115, 22, 0.34)' : 'rgba(255, 190, 80, 0.35)'
+            );
             grad.addColorStop(1, 'rgba(255, 140, 30, 0)');
             ctx.fillStyle = grad;
             ctx.fillRect(px - 56, py - 56, 136, 136);
@@ -3119,6 +3304,8 @@ export class GameEngine {
       ctx.scale(animal.facing, 1);
       if (animal.hitFlash > 0) {
         ctx.filter = 'brightness(0) invert(1)';
+      } else if ((animal.burnTimer ?? 0) > 0) {
+        ctx.filter = 'sepia(0.8) saturate(3) hue-rotate(-25deg) brightness(1.15)';
       }
       ctx.drawImage(sprite, -sprW / 2, -sprH, sprW, sprH);
       ctx.restore();
@@ -3144,6 +3331,8 @@ export class GameEngine {
         ctx.scale(enemy.facing * stretchX, stretchY);
         if (enemy.hitFlash > 0) {
           ctx.filter = 'brightness(0) invert(1)';
+        } else if ((enemy.burnTimer ?? 0) > 0) {
+          ctx.filter = 'sepia(0.8) saturate(3) hue-rotate(-25deg) brightness(1.15)';
         }
         ctx.drawImage(sprite, -12, -18, 24, 18);
         ctx.restore();
@@ -3188,6 +3377,8 @@ export class GameEngine {
         ctx.scale(enemy.facing, 1);
         if (enemy.hitFlash > 0) {
           ctx.filter = 'brightness(0) invert(1)';
+        } else if ((enemy.burnTimer ?? 0) > 0) {
+          ctx.filter = 'sepia(0.8) saturate(3) hue-rotate(-25deg) brightness(1.15)';
         }
         ctx.drawImage(sprite, -sprW / 2, -sprH, sprW, sprH);
         ctx.restore();
@@ -3242,17 +3433,23 @@ export class GameEngine {
         ctx.scale(enemy.facing * swell, swell);
         if (enemy.hitFlash > 0 || fuseFlash) {
           ctx.filter = 'brightness(0) invert(1)';
+        } else if ((enemy.burnTimer ?? 0) > 0) {
+          ctx.filter = 'sepia(0.8) saturate(3) hue-rotate(-25deg) brightness(1.15)';
         }
         ctx.drawImage(sprite, -10, -36, 20, 36);
         ctx.restore();
       }
 
       if (enemy.hp < enemy.maxHp) {
-        const barW = enemy.maxHp >= 200 ? 36 : 24;
+        const isHeavy =
+          enemy.kind === 'colossus_reaper' ||
+          enemy.kind === 'shadow_stalker' ||
+          enemy.maxHp >= 150;
+        const barW = isHeavy ? 36 : 24;
         const pct = Math.max(0, enemy.hp / enemy.maxHp);
         ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
         ctx.fillRect(enemy.x + enemy.width / 2 - barW / 2 - 1, enemy.y - 8, barW + 2, 4);
-        ctx.fillStyle = enemy.maxHp >= 200 ? '#dc2626' : '#ef4444';
+        ctx.fillStyle = isHeavy ? '#dc2626' : '#ef4444';
         ctx.fillRect(enemy.x + enemy.width / 2 - barW / 2, enemy.y - 7, barW * pct, 2);
       }
     }
@@ -3281,6 +3478,23 @@ export class GameEngine {
     ctx.globalAlpha = 1;
 
     ctx.restore();
+
+    // Tinte / viñeta de quemadura por lava en pantalla
+    if (this.playerBurnTimer > 0) {
+      const burnRatio = Math.min(1, this.playerBurnTimer / 0.42);
+      const grad = ctx.createRadialGradient(
+        width / 2,
+        height / 2,
+        Math.min(width, height) * 0.25,
+        width / 2,
+        height / 2,
+        Math.max(width, height) * 0.72
+      );
+      grad.addColorStop(0, 'rgba(239, 68, 68, 0)');
+      grad.addColorStop(1, `rgba(234, 88, 12, ${(0.42 * burnRatio).toFixed(3)})`);
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, width, height);
+    }
   }
 
   private renderMeleeSweepVfx(ctx: CanvasRenderingContext2D) {
@@ -3333,6 +3547,9 @@ export class GameEngine {
     ctx.save();
     ctx.translate(centerX, centerY);
     ctx.scale(p.facing, 1);
+    if (this.playerBurnTimer > 0) {
+      ctx.filter = 'sepia(0.8) saturate(3) hue-rotate(-25deg) brightness(1.15)';
+    }
     ctx.drawImage(sprite, -10, -18, 20, 36);
     const armorOrder: ArmorSlotType[] = ['boots', 'chestplate', 'helmet'];
     for (const slotType of armorOrder) {

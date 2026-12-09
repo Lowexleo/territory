@@ -36,7 +36,11 @@ import {
   HOTBAR_SIZE,
   HudSnapshot,
   ITEM_DEFS,
+  InventorySlot,
   ItemId,
+  MATERIAL_BASE_VALUES,
+  getSlotAxePower,
+  getSlotMeleeDamage,
 } from '../game/types';
 
 interface HUDProps {
@@ -74,6 +78,24 @@ function detectTouchDevice(): boolean {
     window.matchMedia('(pointer: coarse)').matches ||
     window.innerWidth < 768
   );
+}
+
+function formatSlotTooltip(slot: InventorySlot, fallback: string): string {
+  if (!slot.itemId) return fallback;
+  const def = ITEM_DEFS[slot.itemId];
+  if (def.category === 'sword') {
+    return `${def.name} · ATK ${getSlotMeleeDamage(slot)} — ${def.description}`;
+  }
+  if (def.category === 'axe') {
+    return `${def.name} · ATK ${getSlotMeleeDamage(slot)} · Tala ${getSlotAxePower(slot)} — ${def.description}`;
+  }
+  if (def.category === 'pickaxe') {
+    return `${def.name} · Nivel ${def.tier ?? 1} · ATK ${getSlotMeleeDamage(slot)} — ${def.description}`;
+  }
+  if (def.materialValue !== undefined) {
+    return `${def.name} · Base ${def.materialValue} — ${def.description}`;
+  }
+  return `${def.name}: ${def.description}`;
 }
 
 export const HUD: React.FC<HUDProps> = ({
@@ -377,8 +399,20 @@ export const HUD: React.FC<HUDProps> = ({
 
   const renderHotbar = (compact: boolean) => (
     <div className="flex flex-col items-center gap-1 max-w-full">
-      <div className="text-[11px] sm:text-xs font-semibold text-slate-100 bg-slate-900/85 border border-slate-700/70 px-2.5 py-0.5 rounded-md shadow truncate max-w-[260px]">
-        {activeItemDef ? activeItemDef.name : 'Mano vacía'}
+      <div className="text-[11px] sm:text-xs font-semibold text-slate-100 bg-slate-900/85 border border-slate-700/70 px-2.5 py-0.5 rounded-md shadow truncate max-w-[300px] font-mono-tabular">
+        {activeItemDef ? (
+          <>
+            <span>{activeItemDef.name}</span>
+            {(activeItemDef.category === 'sword' || activeItemDef.category === 'axe') && (
+              <span className="text-amber-300"> · ATK {getSlotMeleeDamage(activeSlot)}</span>
+            )}
+            {activeItemDef.category === 'axe' && (
+              <span className="text-emerald-300"> · Tala {getSlotAxePower(activeSlot)}</span>
+            )}
+          </>
+        ) : (
+          'Mano vacía'
+        )}
       </div>
 
       <div className="pointer-events-auto touch-control flex items-center gap-1 sm:gap-1.5 p-1 sm:p-1.5 rounded-xl bg-slate-900/90 border border-slate-700/80 shadow-xl backdrop-blur-sm max-w-[calc(100vw-1.5rem)] overflow-x-auto">
@@ -390,7 +424,7 @@ export const HUD: React.FC<HUDProps> = ({
               key={idx}
               type="button"
               onClick={(e) => handleInventorySlotClick(idx, e)}
-              title={def ? def.name : `Casilla ${idx + 1}`}
+              title={formatSlotTooltip(slot, `Casilla ${idx + 1}`)}
               className={`relative shrink-0 rounded-lg border-2 flex items-center justify-center transition-transform cursor-pointer ${
                 compact ? 'w-10 h-10' : 'w-12 h-12'
               } ${
@@ -645,7 +679,7 @@ export const HUD: React.FC<HUDProps> = ({
                       type="button"
                       onClick={(e) => handleInventorySlotClick(idx, e)}
                       onContextMenu={(e) => handleSlotContextAction('inv', idx, e)}
-                      title={def ? `${def.name}: ${def.description}` : 'Vacío'}
+                      title={formatSlotTooltip(slot, 'Vacío')}
                       className={`relative aspect-square rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
                         isSwapSelected
                           ? 'border-amber-400 bg-amber-500/20'
@@ -740,9 +774,36 @@ export const HUD: React.FC<HUDProps> = ({
                 ) : (
                   <>
                     <div className="min-w-0">
-                      <p className="text-sm font-semibold text-slate-100 truncate">
-                        {inspectedDef.name}
-                      </p>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <p className="text-sm font-semibold text-slate-100 truncate">
+                          {inspectedDef.name}
+                        </p>
+                        {(inspectedDef.category === 'sword' || inspectedDef.category === 'axe') && (
+                          <span className="px-1.5 py-0.5 text-[10px] font-bold rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 font-mono-tabular">
+                            ATK {getSlotMeleeDamage(inspectedSlot.slot)}
+                          </span>
+                        )}
+                        {inspectedDef.category === 'axe' && (
+                          <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-mono-tabular">
+                            Tala {getSlotAxePower(inspectedSlot.slot)}
+                          </span>
+                        )}
+                        {inspectedDef.category === 'pickaxe' && (
+                          <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-sky-500/20 text-sky-300 border border-sky-500/40 font-mono-tabular">
+                            Nivel {inspectedDef.tier ?? 1} · ATK {getSlotMeleeDamage(inspectedSlot.slot)}
+                          </span>
+                        )}
+                        {inspectedDef.toolMaterial && (
+                          <span className="px-1.5 py-0.5 text-[10px] font-medium rounded bg-slate-800 text-slate-300 border border-slate-700 font-mono-tabular">
+                            Base {MATERIAL_BASE_VALUES[inspectedDef.toolMaterial].base}
+                          </span>
+                        )}
+                        {inspectedDef.materialValue !== undefined && !inspectedDef.toolMaterial && (
+                          <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded bg-violet-500/20 text-violet-300 border border-violet-500/40 font-mono-tabular">
+                            Tier Base {inspectedDef.materialValue}
+                          </span>
+                        )}
+                      </div>
                       <p className="text-xs text-slate-400 mt-0.5">
                         {inspectedDef.description}
                       </p>
@@ -820,7 +881,7 @@ export const HUD: React.FC<HUDProps> = ({
                         type="button"
                         onClick={(e) => handleChestSlotClick(cIdx, e)}
                         onContextMenu={(e) => handleSlotContextAction('chest', cIdx, e)}
-                        title={def ? `${def.name}: ${def.description}` : 'Ranura vacía'}
+                        title={formatSlotTooltip(slot, 'Ranura vacía')}
                         className={`relative aspect-square rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
                           isSwapSelected
                             ? 'border-amber-400 bg-amber-500/20'
@@ -901,9 +962,22 @@ export const HUD: React.FC<HUDProps> = ({
                             />
                           )}
                           <div className="min-w-0">
-                            <div className="text-xs font-semibold text-slate-100 truncate">
-                              {resultDef.name}
-                              {recipe.resultCount > 1 ? ` ×${recipe.resultCount}` : ''}
+                            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-100 truncate">
+                              <span className="truncate">
+                                {resultDef.name}
+                                {recipe.resultCount > 1 ? ` ×${recipe.resultCount}` : ''}
+                              </span>
+                              {(resultDef.category === 'sword' || resultDef.category === 'axe') &&
+                                resultDef.meleeDamage && (
+                                  <span className="px-1.5 py-0.2 text-[10px] font-bold rounded bg-amber-500/20 text-amber-300 border border-amber-500/35 font-mono-tabular shrink-0">
+                                    ATK {resultDef.meleeDamage}+
+                                  </span>
+                                )}
+                              {resultDef.category === 'pickaxe' && resultDef.tier && (
+                                <span className="px-1.5 py-0.2 text-[10px] font-semibold rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 font-mono-tabular shrink-0">
+                                  Nv.{resultDef.tier}
+                                </span>
+                              )}
                             </div>
                             <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-400 font-mono-tabular">
                               {recipe.ingredients.map((ing) => {

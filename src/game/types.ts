@@ -27,6 +27,14 @@ export enum TileId {
   CHEST = 15,
   BED = 16,
   FURNACE = 17,
+  COPPER_ORE = 18,
+  DIAMOND_ORE = 19,
+  OBSIDIAN = 20,
+  LAVA = 21,
+  COPPER_BLOCK = 22,
+  IRON_BLOCK = 23,
+  GOLD_BLOCK = 24,
+  DIAMOND_BLOCK = 25,
 }
 
 export enum WallId {
@@ -48,8 +56,18 @@ export type ItemId =
   | 'bed'
   | 'furnace'
   | 'coal'
+  | 'copper_ore'
+  | 'copper_ingot'
+  | 'copper_block'
   | 'iron_ore'
+  | 'iron_ingot'
+  | 'iron_block'
   | 'gold_ore'
+  | 'gold_ingot'
+  | 'gold_block'
+  | 'diamond'
+  | 'diamond_block'
+  | 'obsidian'
   | 'gel'
   | 'apple'
   | 'berries'
@@ -63,13 +81,25 @@ export type ItemId =
   | 'healing_potion'
   | 'wood_pickaxe'
   | 'stone_pickaxe'
+  | 'copper_pickaxe'
+  | 'gold_pickaxe'
   | 'iron_pickaxe'
+  | 'diamond_pickaxe'
+  | 'obsidian_pickaxe'
   | 'wood_axe'
   | 'stone_axe'
+  | 'copper_axe'
+  | 'gold_axe'
+  | 'iron_axe'
+  | 'diamond_axe'
+  | 'obsidian_axe'
   | 'wood_sword'
   | 'stone_sword'
-  | 'iron_sword'
+  | 'copper_sword'
   | 'gold_sword'
+  | 'iron_sword'
+  | 'diamond_sword'
+  | 'obsidian_sword'
   | 'wood_helmet'
   | 'wood_chestplate'
   | 'wood_boots'
@@ -88,6 +118,42 @@ export type ArmorSlotType = 'helmet' | 'chestplate' | 'boots';
 export type ArmorMaterial = 'wood' | 'leather' | 'iron' | 'gold';
 export type EquippedArmor = Record<ArmorSlotType, ItemId | null>;
 
+export type ToolMaterialId = 'wood' | 'copper' | 'gold' | 'iron' | 'diamond' | 'obsidian';
+
+export const MATERIAL_BASE_VALUES: Record<
+  ToolMaterialId,
+  { base: number; tier: number; label: string }
+> = {
+  wood: { base: 10, tier: 1, label: 'Madera' },
+  copper: { base: 15, tier: 2, label: 'Cobre' },
+  gold: { base: 25, tier: 3, label: 'Oro' },
+  iron: { base: 30, tier: 4, label: 'Hierro' },
+  diamond: { base: 50, tier: 5, label: 'Diamante' },
+  obsidian: { base: 80, tier: 6, label: 'Obsidiana' },
+};
+
+export function getScaledWeaponDamage(
+  material: ToolMaterialId,
+  category: 'sword' | 'axe'
+): number {
+  const { base, tier } = MATERIAL_BASE_VALUES[material];
+  const mult = category === 'sword' ? 1.1 + tier * 0.05 : 1.0 + tier * 0.05;
+  return Math.round(base * mult);
+}
+
+export function getForgedWeaponDamage(itemDef: ItemDef): number {
+  if (itemDef.category !== 'sword' && itemDef.category !== 'axe') {
+    return itemDef.meleeDamage ?? 0;
+  }
+  if (!itemDef.toolMaterial) {
+    return itemDef.meleeDamage ?? 12;
+  }
+  const scaled = getScaledWeaponDamage(itemDef.toolMaterial, itemDef.category);
+  const { tier } = MATERIAL_BASE_VALUES[itemDef.toolMaterial];
+  const forgeBonus = Math.floor(Math.random() * (1 + Math.ceil(tier / 2)));
+  return scaled + forgeBonus;
+}
+
 export interface ItemDef {
   id: ItemId;
   name: string;
@@ -100,7 +166,9 @@ export interface ItemDef {
   attackRange?: number; // Alcance del arco en píxeles (2.5 a 3.2 tiles)
   knockback?: number;
   healAmount?: number;
-  tier?: number; // Nivel mínimo de pico requerido (0=mano, 1=madera, 2=piedra, 3=hierro)
+  tier?: number; // Nivel mínimo de pico requerido (0=mano, 1=madera, 2=piedra/cobre, 3=oro/hierro, 4=diamante, 5=obsidiana)
+  toolMaterial?: ToolMaterialId;
+  materialValue?: number;
   armorSlot?: ArmorSlotType;
   defense?: number;
   armorMaterial?: ArmorMaterial;
@@ -114,7 +182,7 @@ export interface TileDef {
   transparent: boolean; // Permite paso de luz solar directa
   hardness: number; // Segundos base con mano o pico lvl 1
   preferredTool: 'pickaxe' | 'axe' | 'any';
-  requiredTier: number; // 0 = mano/cualquiera, 1 = pico madera, 2 = pico piedra
+  requiredTier: number; // 0 = mano/cualquiera, 1 = madera, 2 = piedra/cobre, 3 = hierro/oro
   dropItem?: ItemId;
   dropCount?: number;
   emitsLight?: number; // 0..15
@@ -124,6 +192,21 @@ export interface TileDef {
 export interface InventorySlot {
   itemId: ItemId | null;
   count: number;
+  atk?: number;
+}
+
+export function getSlotMeleeDamage(slot: InventorySlot | null | undefined): number {
+  if (!slot?.itemId) return 0;
+  const def = ITEM_DEFS[slot.itemId];
+  return slot.atk ?? def.meleeDamage ?? def.power ?? 0;
+}
+
+export function getSlotAxePower(slot: InventorySlot | null | undefined): number {
+  if (!slot?.itemId) return 1;
+  const def = ITEM_DEFS[slot.itemId];
+  if (def.category !== 'axe') return def.power ?? 1;
+  const atk = getSlotMeleeDamage(slot);
+  return Math.max(def.power ?? 2, Number((atk / 4.2).toFixed(1)));
 }
 
 export interface RecipeIngredient {
@@ -165,6 +248,35 @@ export interface PlayerState {
 
 export type SlimeVariant = 'green' | 'blue' | 'cave';
 export type HorrorEnemyKind = 'shadow_stalker' | 'colossus_reaper';
+
+export interface HorrorEnemyConfig {
+  label: string;
+  maxHp: number;
+  damage: number;
+  bonusSwordDamage: number;
+  width: number;
+  height: number;
+}
+
+export const HORROR_ENEMY_CONFIG: Record<HorrorEnemyKind, HorrorEnemyConfig> = {
+  colossus_reaper: {
+    label: 'El Guardián Colosal',
+    maxHp: 150,
+    damage: 10,
+    bonusSwordDamage: 0,
+    width: 24,
+    height: 50,
+  },
+  shadow_stalker: {
+    label: 'Acechador Sombrío',
+    maxHp: 150,
+    damage: 10,
+    bonusSwordDamage: 0,
+    width: 22,
+    height: 48,
+  },
+};
+
 export type EnemyKind = 'slime' | 'zombie' | 'explosive_zombie' | HorrorEnemyKind;
 export type AnimalKind = 'cow' | 'pig' | 'chicken';
 
@@ -198,6 +310,8 @@ export interface EnemyEntity {
   swingDuration?: number;
   swingAimAngle?: number;
   mistTimer?: number;
+  burnTimer?: number;
+  lavaCooldown?: number;
 }
 
 export interface AnimalEntity {
@@ -222,12 +336,15 @@ export interface AnimalEntity {
   hitCooldown: number;
   lastHitSwingId: number;
   facing: 1 | -1;
+  burnTimer?: number;
+  lavaCooldown?: number;
 }
 
 export interface DroppedItem {
   id: number;
   itemId: ItemId;
   count: number;
+  atk?: number;
   x: number;
   y: number;
   vx: number;
@@ -504,6 +621,93 @@ export const TILE_DEFS: Record<TileId, TileDef> = {
     emitsLight: 11,
     requiresSupportBelow: true,
   },
+  [TileId.COPPER_ORE]: {
+    id: TileId.COPPER_ORE,
+    name: 'Mena de Cobre',
+    solid: true,
+    transparent: false,
+    hardness: 1.5,
+    preferredTool: 'pickaxe',
+    requiredTier: 1,
+    dropItem: 'copper_ore',
+    dropCount: 1,
+  },
+  [TileId.DIAMOND_ORE]: {
+    id: TileId.DIAMOND_ORE,
+    name: 'Mena de Diamante',
+    solid: true,
+    transparent: false,
+    hardness: 3.0,
+    preferredTool: 'pickaxe',
+    requiredTier: 3,
+    dropItem: 'diamond',
+    dropCount: 1,
+  },
+  [TileId.OBSIDIAN]: {
+    id: TileId.OBSIDIAN,
+    name: 'Obsidiana',
+    solid: true,
+    transparent: false,
+    hardness: 4.8,
+    preferredTool: 'pickaxe',
+    requiredTier: 3,
+    dropItem: 'obsidian',
+    dropCount: 1,
+  },
+  [TileId.LAVA]: {
+    id: TileId.LAVA,
+    name: 'Lava',
+    solid: false,
+    transparent: true,
+    hardness: 999999,
+    preferredTool: 'pickaxe',
+    requiredTier: 99,
+    emitsLight: 13,
+  },
+  [TileId.COPPER_BLOCK]: {
+    id: TileId.COPPER_BLOCK,
+    name: 'Bloque de Cobre',
+    solid: true,
+    transparent: false,
+    hardness: 1.6,
+    preferredTool: 'pickaxe',
+    requiredTier: 1,
+    dropItem: 'copper_block',
+    dropCount: 1,
+  },
+  [TileId.IRON_BLOCK]: {
+    id: TileId.IRON_BLOCK,
+    name: 'Bloque de Hierro',
+    solid: true,
+    transparent: false,
+    hardness: 2.1,
+    preferredTool: 'pickaxe',
+    requiredTier: 2,
+    dropItem: 'iron_block',
+    dropCount: 1,
+  },
+  [TileId.GOLD_BLOCK]: {
+    id: TileId.GOLD_BLOCK,
+    name: 'Bloque de Oro',
+    solid: true,
+    transparent: false,
+    hardness: 2.2,
+    preferredTool: 'pickaxe',
+    requiredTier: 2,
+    dropItem: 'gold_block',
+    dropCount: 1,
+  },
+  [TileId.DIAMOND_BLOCK]: {
+    id: TileId.DIAMOND_BLOCK,
+    name: 'Bloque de Diamante',
+    solid: true,
+    transparent: false,
+    hardness: 3.1,
+    preferredTool: 'pickaxe',
+    requiredTier: 3,
+    dropItem: 'diamond_block',
+    dropCount: 1,
+  },
 };
 
 export const ITEM_DEFS: Record<ItemId, ItemDef> = {
@@ -592,21 +796,108 @@ export const ITEM_DEFS: Record<ItemId, ItemDef> = {
     name: 'Carbón',
     category: 'material',
     stackable: true,
-    description: 'Combustible ideal para antorchas y hornos.',
+    description: 'Combustible ideal para antorchas y fundir lingotes en el Horno.',
+  },
+  copper_ore: {
+    id: 'copper_ore',
+    name: 'Mineral de Cobre',
+    category: 'material',
+    stackable: true,
+    materialValue: 15,
+    description: 'Fúndelo en un Horno para obtener Lingotes de Cobre (Tier 15).',
+  },
+  copper_ingot: {
+    id: 'copper_ingot',
+    name: 'Lingote de Cobre',
+    category: 'material',
+    stackable: true,
+    materialValue: 15,
+    description: 'Metal fundido de Nivel 15 para armas, herramientas y bloques.',
+  },
+  copper_block: {
+    id: 'copper_block',
+    name: 'Bloque de Cobre',
+    category: 'block',
+    stackable: true,
+    placesTile: TileId.COPPER_BLOCK,
+    materialValue: 15,
+    description: 'Bloque metálico sólido forjado con lingotes de cobre.',
   },
   iron_ore: {
     id: 'iron_ore',
     name: 'Mineral de Hierro',
     category: 'material',
     stackable: true,
-    description: 'Metal resistente para herramientas avanzadas.',
+    materialValue: 30,
+    description: 'Fúndelo en un Horno para forjar Lingotes de Hierro (Tier 30).',
+  },
+  iron_ingot: {
+    id: 'iron_ingot',
+    name: 'Lingote de Hierro',
+    category: 'material',
+    stackable: true,
+    materialValue: 30,
+    description: 'Acero resistente de Nivel 30 para armas y herramientas superiores.',
+  },
+  iron_block: {
+    id: 'iron_block',
+    name: 'Bloque de Hierro',
+    category: 'block',
+    stackable: true,
+    placesTile: TileId.IRON_BLOCK,
+    materialValue: 30,
+    description: 'Bloque compacto de hierro forjado.',
   },
   gold_ore: {
     id: 'gold_ore',
     name: 'Mineral de Oro',
     category: 'material',
     stackable: true,
-    description: 'Metal precioso de gran filo y valor.',
+    materialValue: 25,
+    description: 'Fúndelo en un Horno para obtener Lingotes de Oro (Tier 25).',
+  },
+  gold_ingot: {
+    id: 'gold_ingot',
+    name: 'Lingote de Oro',
+    category: 'material',
+    stackable: true,
+    materialValue: 25,
+    description: 'Metal precioso de Nivel 25 de gran velocidad de corte.',
+  },
+  gold_block: {
+    id: 'gold_block',
+    name: 'Bloque de Oro',
+    category: 'block',
+    stackable: true,
+    placesTile: TileId.GOLD_BLOCK,
+    materialValue: 25,
+    description: 'Bloque áureo macizo forjado con lingotes de oro.',
+  },
+  diamond: {
+    id: 'diamond',
+    name: 'Diamante',
+    category: 'material',
+    stackable: true,
+    materialValue: 50,
+    description: 'Gema profunda de Nivel 50 para armas y herramientas legendarias.',
+  },
+  diamond_block: {
+    id: 'diamond_block',
+    name: 'Bloque de Diamante',
+    category: 'block',
+    stackable: true,
+    placesTile: TileId.DIAMOND_BLOCK,
+    materialValue: 50,
+    description: 'Bloque cristalino ultrarresistente de diamante.',
+  },
+  obsidian: {
+    id: 'obsidian',
+    name: 'Obsidiana',
+    category: 'block',
+    stackable: true,
+    placesTile: TileId.OBSIDIAN,
+    materialValue: 80,
+    description: 'Roca volcánica formada junto a la lava (Tier 80).',
   },
   gel: {
     id: 'gel',
@@ -703,7 +994,9 @@ export const ITEM_DEFS: Record<ItemId, ItemDef> = {
     attackCooldown: 0.34,
     attackRange: 60,
     tier: 1,
-    description: 'Mina piedra, carbón y hierro básico.',
+    toolMaterial: 'wood',
+    materialValue: 10,
+    description: 'Mina piedra, carbón y cobre (Tier 1).',
   },
   stone_pickaxe: {
     id: 'stone_pickaxe',
@@ -716,33 +1009,97 @@ export const ITEM_DEFS: Record<ItemId, ItemDef> = {
     attackCooldown: 0.32,
     attackRange: 62,
     tier: 2,
-    description: 'Mina más rápido y extrae mena de oro.',
+    description: 'Mina hierro y mena de oro (Tier 2).',
+  },
+  copper_pickaxe: {
+    id: 'copper_pickaxe',
+    name: 'Pico de Cobre',
+    category: 'pickaxe',
+    stackable: false,
+    power: 3.3,
+    meleeDamage: 11,
+    knockback: 195,
+    attackCooldown: 0.3,
+    attackRange: 63,
+    tier: 2,
+    toolMaterial: 'copper',
+    materialValue: 15,
+    description: 'Pico ágil de Cobre (Tier 2 · Base 15).',
+  },
+  gold_pickaxe: {
+    id: 'gold_pickaxe',
+    name: 'Pico de Oro',
+    category: 'pickaxe',
+    stackable: false,
+    power: 4.3,
+    meleeDamage: 14,
+    knockback: 205,
+    attackCooldown: 0.27,
+    attackRange: 64,
+    tier: 3,
+    toolMaterial: 'gold',
+    materialValue: 25,
+    description: 'Extrae diamante y obsidiana junto a la lava (Tier 3 · Base 25).',
   },
   iron_pickaxe: {
     id: 'iron_pickaxe',
     name: 'Pico de Hierro',
     category: 'pickaxe',
     stackable: false,
-    power: 4.5,
-    meleeDamage: 13,
-    knockback: 205,
-    attackCooldown: 0.29,
-    attackRange: 64,
+    power: 5.2,
+    meleeDamage: 16,
+    knockback: 215,
+    attackCooldown: 0.28,
+    attackRange: 65,
     tier: 3,
-    description: 'Herramienta de minería de alto rendimiento.',
+    toolMaterial: 'iron',
+    materialValue: 30,
+    description: 'Extrae diamante y obsidiana con potencia (Tier 3 · Base 30).',
+  },
+  diamond_pickaxe: {
+    id: 'diamond_pickaxe',
+    name: 'Pico de Diamante',
+    category: 'pickaxe',
+    stackable: false,
+    power: 7.5,
+    meleeDamage: 22,
+    knockback: 235,
+    attackCooldown: 0.24,
+    attackRange: 67,
+    tier: 4,
+    toolMaterial: 'diamond',
+    materialValue: 50,
+    description: 'Minería ultrarrápida de rocas profundas y obsidiana (Tier 4 · Base 50).',
+  },
+  obsidian_pickaxe: {
+    id: 'obsidian_pickaxe',
+    name: 'Pico de Obsidiana',
+    category: 'pickaxe',
+    stackable: false,
+    power: 10.5,
+    meleeDamage: 30,
+    knockback: 260,
+    attackCooldown: 0.22,
+    attackRange: 70,
+    tier: 5,
+    toolMaterial: 'obsidian',
+    materialValue: 80,
+    description: 'Pulveriza cualquier bloque minable al instante (Tier 5 · Base 80).',
   },
   wood_axe: {
     id: 'wood_axe',
     name: 'Hacha de Madera',
     category: 'axe',
     stackable: false,
-    power: 2.4,
-    meleeDamage: 10,
+    power: 2.6,
+    meleeDamage: getScaledWeaponDamage('wood', 'axe'),
     knockback: 195,
     attackCooldown: 0.33,
     attackRange: 62,
     tier: 1,
-    description: 'Tala troncos y hojas rápidamente.',
+    toolMaterial: 'wood',
+    materialValue: 10,
+    description: 'Tala básica y golpe ligero (Base 10).',
   },
   stone_axe: {
     id: 'stone_axe',
@@ -755,55 +1112,178 @@ export const ITEM_DEFS: Record<ItemId, ItemDef> = {
     attackCooldown: 0.3,
     attackRange: 64,
     tier: 2,
-    description: 'Tala árboles con gran velocidad.',
+    description: 'Tala árboles con buena velocidad.',
+  },
+  copper_axe: {
+    id: 'copper_axe',
+    name: 'Hacha de Cobre',
+    category: 'axe',
+    stackable: false,
+    power: 4.2,
+    meleeDamage: getScaledWeaponDamage('copper', 'axe'),
+    knockback: 230,
+    attackCooldown: 0.29,
+    attackRange: 65,
+    tier: 2,
+    toolMaterial: 'copper',
+    materialValue: 15,
+    description: 'Corte afilado de cobre para troncos y combate (Base 15).',
+  },
+  gold_axe: {
+    id: 'gold_axe',
+    name: 'Hacha de Oro',
+    category: 'axe',
+    stackable: false,
+    power: 6.9,
+    meleeDamage: getScaledWeaponDamage('gold', 'axe'),
+    knockback: 255,
+    attackCooldown: 0.24,
+    attackRange: 67,
+    tier: 3,
+    toolMaterial: 'gold',
+    materialValue: 25,
+    description: 'Tala veloz de alto impacto (Base 25).',
+  },
+  iron_axe: {
+    id: 'iron_axe',
+    name: 'Hacha de Hierro',
+    category: 'axe',
+    stackable: false,
+    power: 8.6,
+    meleeDamage: getScaledWeaponDamage('iron', 'axe'),
+    knockback: 280,
+    attackCooldown: 0.26,
+    attackRange: 68,
+    tier: 3,
+    toolMaterial: 'iron',
+    materialValue: 30,
+    description: 'Hacha pesada de acero para troncos gruesos (Base 30).',
+  },
+  diamond_axe: {
+    id: 'diamond_axe',
+    name: 'Hacha de Diamante',
+    category: 'axe',
+    stackable: false,
+    power: 15.0,
+    meleeDamage: getScaledWeaponDamage('diamond', 'axe'),
+    knockback: 325,
+    attackCooldown: 0.23,
+    attackRange: 72,
+    tier: 4,
+    toolMaterial: 'diamond',
+    materialValue: 50,
+    description: 'Tala instantánea y golpes devastadores (Base 50).',
+  },
+  obsidian_axe: {
+    id: 'obsidian_axe',
+    name: 'Hacha de Obsidiana',
+    category: 'axe',
+    stackable: false,
+    power: 24.8,
+    meleeDamage: getScaledWeaponDamage('obsidian', 'axe'),
+    knockback: 370,
+    attackCooldown: 0.22,
+    attackRange: 75,
+    tier: 5,
+    toolMaterial: 'obsidian',
+    materialValue: 80,
+    description: 'Hacha volcánica imparable para tala y combate (Base 80).',
   },
   wood_sword: {
     id: 'wood_sword',
     name: 'Espada de Madera',
     category: 'sword',
     stackable: false,
-    power: 15,
-    meleeDamage: 15,
+    power: getScaledWeaponDamage('wood', 'sword'),
+    meleeDamage: getScaledWeaponDamage('wood', 'sword'),
     knockback: 245,
     attackCooldown: 0.28,
     attackRange: 68,
-    description: 'Arma ligera (15 Daño · Arco amplio).',
+    toolMaterial: 'wood',
+    materialValue: 10,
+    description: 'Arma ligera de madera (Base 10 · Arco amplio).',
   },
   stone_sword: {
     id: 'stone_sword',
     name: 'Espada de Piedra',
     category: 'sword',
     stackable: false,
-    power: 24,
-    meleeDamage: 24,
-    knockback: 280,
-    attackCooldown: 0.26,
-    attackRange: 72,
-    description: 'Hoja afilada de roca (24 Daño · Arco amplio).',
+    power: 16,
+    meleeDamage: 16,
+    knockback: 265,
+    attackCooldown: 0.27,
+    attackRange: 70,
+    description: 'Hoja afilada de roca (Arco amplio).',
   },
-  iron_sword: {
-    id: 'iron_sword',
-    name: 'Espada de Hierro',
+  copper_sword: {
+    id: 'copper_sword',
+    name: 'Espada de Cobre',
     category: 'sword',
     stackable: false,
-    power: 36,
-    meleeDamage: 36,
-    knockback: 315,
-    attackCooldown: 0.23,
-    attackRange: 75,
-    description: 'Arma de acero resistente (36 Daño · Alcance extendido).',
+    power: getScaledWeaponDamage('copper', 'sword'),
+    meleeDamage: getScaledWeaponDamage('copper', 'sword'),
+    knockback: 275,
+    attackCooldown: 0.26,
+    attackRange: 71,
+    toolMaterial: 'copper',
+    materialValue: 15,
+    description: 'Espada forjada en cobre (Base 15 · Arco amplio).',
   },
   gold_sword: {
     id: 'gold_sword',
     name: 'Espada Dorada',
     category: 'sword',
     stackable: false,
-    power: 52,
-    meleeDamage: 52,
-    knockback: 360,
+    power: getScaledWeaponDamage('gold', 'sword'),
+    meleeDamage: getScaledWeaponDamage('gold', 'sword'),
+    knockback: 310,
+    attackCooldown: 0.19,
+    attackRange: 74,
+    toolMaterial: 'gold',
+    materialValue: 25,
+    description: 'Hoja real ultrarrápida (Base 25 · Cadencia alta).',
+  },
+  iron_sword: {
+    id: 'iron_sword',
+    name: 'Espada de Hierro',
+    category: 'sword',
+    stackable: false,
+    power: getScaledWeaponDamage('iron', 'sword'),
+    meleeDamage: getScaledWeaponDamage('iron', 'sword'),
+    knockback: 335,
+    attackCooldown: 0.23,
+    attackRange: 76,
+    toolMaterial: 'iron',
+    materialValue: 30,
+    description: 'Espada de acero resistente (Base 30 · Alcance extendido).',
+  },
+  diamond_sword: {
+    id: 'diamond_sword',
+    name: 'Espada de Diamante',
+    category: 'sword',
+    stackable: false,
+    power: getScaledWeaponDamage('diamond', 'sword'),
+    meleeDamage: getScaledWeaponDamage('diamond', 'sword'),
+    knockback: 380,
+    attackCooldown: 0.21,
+    attackRange: 80,
+    toolMaterial: 'diamond',
+    materialValue: 50,
+    description: 'Filo cristalino letal (Base 50 · Alcance maestro).',
+  },
+  obsidian_sword: {
+    id: 'obsidian_sword',
+    name: 'Espada de Obsidiana',
+    category: 'sword',
+    stackable: false,
+    power: getScaledWeaponDamage('obsidian', 'sword'),
+    meleeDamage: getScaledWeaponDamage('obsidian', 'sword'),
+    knockback: 430,
     attackCooldown: 0.2,
-    attackRange: 77,
-    description: 'Espada real devastadora (52 Daño · Alcance máximo).',
+    attackRange: 84,
+    toolMaterial: 'obsidian',
+    materialValue: 80,
+    description: 'Mandoble volcánico definitivo (Base 80 · Alcance colosal).',
   },
   wood_helmet: {
     id: 'wood_helmet',
@@ -987,6 +1467,13 @@ export const CRAFTING_RECIPES: CraftingRecipe[] = [
     requiresWorkbench: false,
   },
   {
+    id: 'wood_axe_craft',
+    result: 'wood_axe',
+    resultCount: 1,
+    ingredients: [{ itemId: 'planks', count: 4 }],
+    requiresWorkbench: false,
+  },
+  {
     id: 'wood_sword_craft',
     result: 'wood_sword',
     resultCount: 1,
@@ -1024,24 +1511,113 @@ export const CRAFTING_RECIPES: CraftingRecipe[] = [
     requiresWorkbench: true,
   },
   {
-    id: 'iron_pickaxe_craft',
-    result: 'iron_pickaxe',
+    id: 'copper_ingot_coal_craft',
+    result: 'copper_ingot',
+    resultCount: 2,
+    ingredients: [
+      { itemId: 'copper_ore', count: 1 },
+      { itemId: 'coal', count: 1 },
+    ],
+    requiresWorkbench: false,
+    requiresFurnace: true,
+  },
+  {
+    id: 'iron_ingot_coal_craft',
+    result: 'iron_ingot',
+    resultCount: 2,
+    ingredients: [
+      { itemId: 'iron_ore', count: 1 },
+      { itemId: 'coal', count: 1 },
+    ],
+    requiresWorkbench: false,
+    requiresFurnace: true,
+  },
+  {
+    id: 'gold_ingot_coal_craft',
+    result: 'gold_ingot',
+    resultCount: 2,
+    ingredients: [
+      { itemId: 'gold_ore', count: 1 },
+      { itemId: 'coal', count: 1 },
+    ],
+    requiresWorkbench: false,
+    requiresFurnace: true,
+  },
+  {
+    id: 'copper_block_craft',
+    result: 'copper_block',
+    resultCount: 1,
+    ingredients: [{ itemId: 'copper_ingot', count: 4 }],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'iron_block_craft',
+    result: 'iron_block',
+    resultCount: 1,
+    ingredients: [{ itemId: 'iron_ingot', count: 4 }],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'gold_block_craft',
+    result: 'gold_block',
+    resultCount: 1,
+    ingredients: [{ itemId: 'gold_ingot', count: 4 }],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'diamond_block_craft',
+    result: 'diamond_block',
+    resultCount: 1,
+    ingredients: [{ itemId: 'diamond', count: 4 }],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'copper_pickaxe_craft',
+    result: 'copper_pickaxe',
     resultCount: 1,
     ingredients: [
       { itemId: 'planks', count: 2 },
-      { itemId: 'iron_ore', count: 4 },
-      { itemId: 'coal', count: 1 },
+      { itemId: 'copper_ingot', count: 4 },
     ],
     requiresWorkbench: true,
   },
   {
-    id: 'iron_sword_craft',
-    result: 'iron_sword',
+    id: 'copper_axe_craft',
+    result: 'copper_axe',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'planks', count: 2 },
+      { itemId: 'copper_ingot', count: 3 },
+    ],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'copper_sword_craft',
+    result: 'copper_sword',
     resultCount: 1,
     ingredients: [
       { itemId: 'planks', count: 1 },
-      { itemId: 'iron_ore', count: 5 },
-      { itemId: 'coal', count: 1 },
+      { itemId: 'copper_ingot', count: 4 },
+    ],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'gold_pickaxe_craft',
+    result: 'gold_pickaxe',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'planks', count: 2 },
+      { itemId: 'gold_ingot', count: 4 },
+    ],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'gold_axe_craft',
+    result: 'gold_axe',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'planks', count: 2 },
+      { itemId: 'gold_ingot', count: 3 },
     ],
     requiresWorkbench: true,
   },
@@ -1051,8 +1627,100 @@ export const CRAFTING_RECIPES: CraftingRecipe[] = [
     resultCount: 1,
     ingredients: [
       { itemId: 'planks', count: 1 },
-      { itemId: 'gold_ore', count: 5 },
-      { itemId: 'coal', count: 2 },
+      { itemId: 'gold_ingot', count: 4 },
+    ],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'iron_pickaxe_craft',
+    result: 'iron_pickaxe',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'planks', count: 2 },
+      { itemId: 'iron_ingot', count: 4 },
+    ],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'iron_axe_craft',
+    result: 'iron_axe',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'planks', count: 2 },
+      { itemId: 'iron_ingot', count: 3 },
+    ],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'iron_sword_craft',
+    result: 'iron_sword',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'planks', count: 1 },
+      { itemId: 'iron_ingot', count: 4 },
+    ],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'diamond_pickaxe_craft',
+    result: 'diamond_pickaxe',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'planks', count: 2 },
+      { itemId: 'diamond', count: 3 },
+    ],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'diamond_axe_craft',
+    result: 'diamond_axe',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'planks', count: 2 },
+      { itemId: 'diamond', count: 3 },
+    ],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'diamond_sword_craft',
+    result: 'diamond_sword',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'planks', count: 1 },
+      { itemId: 'diamond', count: 4 },
+    ],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'obsidian_pickaxe_craft',
+    result: 'obsidian_pickaxe',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'planks', count: 2 },
+      { itemId: 'obsidian', count: 5 },
+      { itemId: 'diamond', count: 1 },
+    ],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'obsidian_axe_craft',
+    result: 'obsidian_axe',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'planks', count: 2 },
+      { itemId: 'obsidian', count: 4 },
+      { itemId: 'diamond', count: 1 },
+    ],
+    requiresWorkbench: true,
+  },
+  {
+    id: 'obsidian_sword_craft',
+    result: 'obsidian_sword',
+    resultCount: 1,
+    ingredients: [
+      { itemId: 'planks', count: 1 },
+      { itemId: 'obsidian', count: 5 },
+      { itemId: 'diamond', count: 1 },
     ],
     requiresWorkbench: true,
   },

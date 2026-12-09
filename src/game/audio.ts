@@ -98,6 +98,10 @@ class SoundEngine {
     this.playTone(190, 52, 0.22, 'sawtooth', 0.11);
   }
 
+  playLavaBurn() {
+    this.playTone(220, 75, 0.18, 'sawtooth', 0.09);
+  }
+
   playScreamer(reducedIntensity = false) {
     const ctx = this.ensureContext();
     if (!ctx) return;
