@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { CharacterSelector } from './components/CharacterSelector';
 import { GameCanvas } from './components/GameCanvas';
 import { HUD } from './components/HUD';
 import { ScreamerOverlay } from './components/ScreamerOverlay';
@@ -11,6 +12,7 @@ import {
   HorrorEnemyKind,
   HudSnapshot,
   INVENTORY_SIZE,
+  PlayableCharacterId,
 } from './game/types';
 
 const HORROR_SETTINGS_KEY = 'terrarialite_horror_settings_v1';
@@ -18,6 +20,7 @@ const HORROR_SETTINGS_KEY = 'terrarialite_horror_settings_v1';
 const INITIAL_HUD: HudSnapshot = {
   hp: 100,
   maxHp: 100,
+  characterId: 'explorer',
   armor: { helmet: null, chestplate: null, boots: null },
   defense: 0,
   selectedSlot: 0,
@@ -137,16 +140,31 @@ export default function App() {
       )}
 
       {screenState === 'TITLE_MENU' && (
-        <div className="fixed inset-0 z-30 flex items-center justify-center bg-slate-950/70 backdrop-blur-sm p-6">
-          <div className="w-full max-w-lg rounded-2xl bg-slate-900/95 border border-slate-700/80 p-8 shadow-2xl">
-            <h1 className="font-display text-4xl font-bold tracking-tight text-slate-50">
-              TerrariaLite
-            </h1>
-            <p className="mt-2 text-sm text-slate-300 leading-relaxed">
-              Explora cavernas generadas proceduralmente, forja armaduras, construye refugios iluminados y sobrevive a los horrores nocturnos.
-            </p>
+        <div className="fixed inset-0 z-30 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm p-4 sm:p-6">
+          <div className="w-full max-w-2xl max-h-[94vh] overflow-y-auto rounded-2xl bg-slate-900/95 border border-slate-700/80 p-5 sm:p-7 shadow-2xl">
+            <div className="flex flex-col sm:flex-row sm:items-end sm:justify-between gap-2">
+              <div>
+                <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-slate-50">
+                  TerrariaLite
+                </h1>
+                <p className="mt-1 text-xs sm:text-sm text-slate-300 leading-relaxed">
+                  Explora cavernas, forja armaduras, construye refugios iluminados y sobrevive a la noche.
+                </p>
+              </div>
+            </div>
 
-            <div className="mt-6 grid grid-cols-2 gap-3 text-xs text-slate-300 bg-slate-950/60 border border-slate-800 rounded-xl p-4">
+            <div className="mt-4">
+              <div className="text-xs font-semibold uppercase tracking-wider text-amber-300/90 mb-2">
+                Elige tu Personaje
+              </div>
+              <CharacterSelector
+                selectedId={hud.characterId}
+                onSelect={(id: PlayableCharacterId) => engineRef.current?.setCharacter(id, false)}
+                compact
+              />
+            </div>
+
+            <div className="mt-4 grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] sm:text-xs text-slate-300 bg-slate-950/60 border border-slate-800 rounded-xl p-3">
               <div>
                 <span className="font-semibold text-amber-300">A / D o Joystick:</span> Moverse
               </div>
@@ -154,20 +172,20 @@ export default function App() {
                 <span className="font-semibold text-amber-300">Espacio / W:</span> Salto variable
               </div>
               <div>
-                <span className="font-semibold text-amber-300">Clic Izquierdo:</span> Minar / Atacar
+                <span className="font-semibold text-amber-300">Clic Izq.:</span> Minar / Atacar
               </div>
               <div>
-                <span className="font-semibold text-amber-300">Clic Derecho:</span> Colocar / Equipar
+                <span className="font-semibold text-amber-300">Clic Der.:</span> Colocar / Usar
               </div>
               <div>
-                <span className="font-semibold text-amber-300">1 - 9 o Rueda:</span> Hotbar
+                <span className="font-semibold text-amber-300">1 - 9 / Q:</span> Hotbar / Soltar
               </div>
               <div>
-                <span className="font-semibold text-amber-300">E o Esc:</span> Inventario y Armadura
+                <span className="font-semibold text-amber-300">E o Esc:</span> Inventario
               </div>
             </div>
 
-            <div className="mt-6 flex flex-wrap items-center gap-3">
+            <div className="mt-5 flex flex-wrap items-center gap-3">
               {hasSavedWorld ? (
                 <>
                   <button

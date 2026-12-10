@@ -5,6 +5,8 @@ import {
   HorrorEnemyKind,
   ITEM_DEFS,
   ItemId,
+  PLAYABLE_CHARACTERS,
+  PlayableCharacterId,
   SlimeVariant,
   TILE_SIZE,
   TileId,
@@ -43,6 +45,13 @@ function drawMatrix(
   }
 }
 
+export interface PlayerSpriteSet {
+  idle: HTMLCanvasElement;
+  walkA: HTMLCanvasElement;
+  walkB: HTMLCanvasElement;
+  jump: HTMLCanvasElement;
+}
+
 export interface SpriteAtlas {
   tiles: Record<TileId, HTMLCanvasElement>;
   walls: Record<WallId, HTMLCanvasElement>;
@@ -58,10 +67,7 @@ export interface SpriteAtlas {
   screamerPortraits: Record<HorrorEnemyKind, HTMLCanvasElement>;
   armorOverlays: Record<ArmorMaterial, Record<ArmorSlotType, HTMLCanvasElement>>;
   animals: Record<AnimalKind, HTMLCanvasElement>;
-  playerIdle: HTMLCanvasElement;
-  playerWalkA: HTMLCanvasElement;
-  playerWalkB: HTMLCanvasElement;
-  playerJump: HTMLCanvasElement;
+  players: Record<PlayableCharacterId, PlayerSpriteSet>;
   crackStages: HTMLCanvasElement[];
 }
 
@@ -1080,34 +1086,152 @@ function generateAnimalSprite(kind: AnimalKind): HTMLCanvasElement {
   return canvas;
 }
 
-function generatePlayerSprite(pose: 'idle' | 'walkA' | 'walkB' | 'jump'): HTMLCanvasElement {
+interface CharacterSpriteTemplate {
+  headAndTorso: string[];
+  palette: Record<string, string>;
+}
+
+const CHARACTER_SPRITE_TEMPLATES: Record<PlayableCharacterId, CharacterSpriteTemplate> = {
+  explorer: {
+    palette: {
+      H: '#4a2e1b', // Pelo castaño
+      S: '#f1c29b', // Piel
+      E: '#1e293b', // Ojo
+      T: '#2563eb', // Camisa azul aventurero
+      B: '#1d4ed8', // Sombra camisa
+      C: '#f59e0b', // Hebilla cinturón
+      P: '#475569', // Pantalón
+      F: '#3b2414', // Botas
+    },
+    headAndTorso: [
+      '..HHHHHH..',
+      '.HHHHHHHH.',
+      '.HHSSSSSH.',
+      '..SSSSESS.',
+      '..SSSSSSS.',
+      '...SSSS...',
+      '..TTTTTT..',
+      '.TTTTTTTT.',
+      '.TTBBBBTT.',
+      '.SSBCCBSS.',
+      '..PPPPPP..',
+    ],
+  },
+  miner: {
+    palette: {
+      H: '#eab308', // Casco minero amarillo
+      L: '#fef08a', // Lámpara frontal
+      M: '#78350f', // Barba / patillas castaño oscuro
+      S: '#ecc098', // Piel
+      E: '#1e293b', // Ojo
+      T: '#d97706', // Chaleco ocre
+      B: '#92400e', // Tirantes / sombra
+      C: '#cbd5e1', // Hebilla metálica
+      P: '#334155', // Pantalón trabajo
+      F: '#292524', // Botas reforzadas
+    },
+    headAndTorso: [
+      '..HHHHHH..',
+      '.HHHHHHHL.',
+      '.MMSSSSSM.',
+      '..MSSSESS.',
+      '..MMMMMMM.',
+      '...MMMM...',
+      '..BTTTTB..',
+      '.BTTTTTTB.',
+      '.TTBBBBTT.',
+      '.SSBCCBSS.',
+      '..PPPPPP..',
+    ],
+  },
+  warrior: {
+    palette: {
+      H: '#1e293b', // Pelo oscuro
+      A: '#dc2626', // Cinta carmesí
+      S: '#eab892', // Piel
+      E: '#0f172a', // Ojo firme
+      T: '#b91c1c', // Túnica roja
+      B: '#64748b', // Hombreras/peto acero
+      C: '#e2e8f0', // Filo metálico
+      P: '#3f3f46', // Pantalón oscuro
+      F: '#18181b', // Grebas oscuras
+    },
+    headAndTorso: [
+      '..HHHHHH..',
+      '.AAAAAAAA.',
+      '.HHSSSSSH.',
+      '..SSSSESS.',
+      '..SSSSSSS.',
+      '...SSSS...',
+      '..BTTTTB..',
+      '.BBTTTTBB.',
+      '.TCBBBBCT.',
+      '.SSBBBBSS.',
+      '..PPPPPP..',
+    ],
+  },
+  ranger: {
+    palette: {
+      H: '#065f46', // Capucha bosque
+      C: '#34d399', // Pañuelo / ribete esmeralda
+      S: '#f1c29b', // Piel
+      E: '#1e293b', // Ojo
+      T: '#059669', // Abrigo verde
+      B: '#047857', // Sombra abrigo
+      P: '#3f6212', // Pantalón oliva
+      F: '#451a03', // Botas ágiles
+    },
+    headAndTorso: [
+      '..HHHHHH..',
+      '.HHHHHHHH.',
+      '.HHSSSSSH.',
+      '.HHSSSESS.',
+      '..HCCCCCC.',
+      '...CCCC...',
+      '..TTTTTT..',
+      '.TTTTTTTT.',
+      '.TTBBBBTT.',
+      '.SSBBBBSS.',
+      '..PPPPPP..',
+    ],
+  },
+  arcane: {
+    palette: {
+      H: '#e2e8f0', // Cabello plateado
+      G: '#c084fc', // Halo/diadema amatista
+      S: '#f5d0b5', // Piel clara
+      E: '#22d3ee', // Ojos místicos brillantes
+      T: '#6d28d9', // Túnica arcana
+      B: '#4c1d95', // Sombra túnica
+      C: '#facc15', // Ribete dorado
+      P: '#312e81', // Pantalón índigo
+      F: '#1e1b4b', // Botas arcanas
+    },
+    headAndTorso: [
+      '..GGGGGG..',
+      '.HHHHHHHH.',
+      '.HHSSSSSH.',
+      '.HHSSSESH.',
+      '.HHSSSSSH.',
+      '...SSSS...',
+      '..CTTTTCC.',
+      '.TTTTTTTT.',
+      '.TTBBBBTT.',
+      '.SSBCCBSS.',
+      '..PPPPPP..',
+    ],
+  },
+};
+
+function generateCharacterSprite(
+  characterId: PlayableCharacterId,
+  pose: 'idle' | 'walkA' | 'walkB' | 'jump'
+): HTMLCanvasElement {
   const canvas = createOffscreenCanvas(20, 36);
   const ctx = canvas.getContext('2d')!;
-  const palette = {
-    H: '#4a2e1b', // Pelo
-    S: '#f1c29b', // Piel
-    E: '#1e293b', // Ojo
-    T: '#2563eb', // Camisa azul aventurero
-    B: '#1d4ed8', // Sombra camisa
-    P: '#475569', // Pantalón
-    F: '#3b2414', // Botas
-  };
+  const template = CHARACTER_SPRITE_TEMPLATES[characterId];
 
-  const headAndTorso = [
-    '..HHHHHH..',
-    '.HHHHHHHH.',
-    '.HHSSSSSH.',
-    '..SSSSESS.',
-    '..SSSSSSS.',
-    '...SSSS...',
-    '..TTTTTT..',
-    '.TTTTTTTT.',
-    '.TTBBBBTT.',
-    '.SSBBBBSS.',
-    '..PPPPPP..',
-  ];
-
-  drawMatrix(ctx, headAndTorso, palette, 2, 0, 2);
+  drawMatrix(ctx, template.headAndTorso, template.palette, 2, 0, 2);
 
   if (pose === 'idle') {
     drawMatrix(
@@ -1117,7 +1241,7 @@ function generatePlayerSprite(pose: 'idle' | 'walkA' | 'walkB' | 'jump'): HTMLCa
         '..PP..PP..',
         '..FF..FF..',
       ],
-      palette,
+      template.palette,
       2,
       0,
       24
@@ -1130,7 +1254,7 @@ function generatePlayerSprite(pose: 'idle' | 'walkA' | 'walkB' | 'jump'): HTMLCa
         'PP......PP',
         'FF......FF',
       ],
-      palette,
+      template.palette,
       2,
       0,
       24
@@ -1143,7 +1267,7 @@ function generatePlayerSprite(pose: 'idle' | 'walkA' | 'walkB' | 'jump'): HTMLCa
         '..PP..PP..',
         '..FF..FF..',
       ],
-      palette,
+      template.palette,
       2,
       0,
       24
@@ -1156,7 +1280,7 @@ function generatePlayerSprite(pose: 'idle' | 'walkA' | 'walkB' | 'jump'): HTMLCa
         '.FF...PP..',
         '......FF..',
       ],
-      palette,
+      template.palette,
       2,
       0,
       24
@@ -1468,6 +1592,16 @@ export function getSpriteAtlas(): SpriteAtlas {
     };
   }
 
+  const players = {} as Record<PlayableCharacterId, PlayerSpriteSet>;
+  for (const ch of PLAYABLE_CHARACTERS) {
+    players[ch.id] = {
+      idle: generateCharacterSprite(ch.id, 'idle'),
+      walkA: generateCharacterSprite(ch.id, 'walkA'),
+      walkB: generateCharacterSprite(ch.id, 'walkB'),
+      jump: generateCharacterSprite(ch.id, 'jump'),
+    };
+  }
+
   cachedAtlas = {
     tiles,
     walls,
@@ -1497,10 +1631,7 @@ export function getSpriteAtlas(): SpriteAtlas {
       pig: generateAnimalSprite('pig'),
       chicken: generateAnimalSprite('chicken'),
     },
-    playerIdle: generatePlayerSprite('idle'),
-    playerWalkA: generatePlayerSprite('walkA'),
-    playerWalkB: generatePlayerSprite('walkB'),
-    playerJump: generatePlayerSprite('jump'),
+    players,
     crackStages: generateCrackStages(),
   };
 

@@ -42,6 +42,13 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({ engine, screenState }) =
         e.preventDefault();
         return;
       }
+      if (e.code === 'KeyQ' && !engine.inventoryOpen) {
+        if (!e.repeat) {
+          engine.dropInventoryItem(undefined, e.shiftKey);
+        }
+        e.preventDefault();
+        return;
+      }
       if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) {
         e.preventDefault();
       }

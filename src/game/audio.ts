@@ -58,6 +58,14 @@ class SoundEngine {
     this.playTone(520, 780, 0.09, 'sine', 0.06);
   }
 
+  playDrop() {
+    this.playTone(300, 170, 0.08, 'triangle', 0.055);
+  }
+
+  playTrash() {
+    this.playTone(170, 65, 0.11, 'sawtooth', 0.055);
+  }
+
   playSwing() {
     this.playTone(340, 130, 0.1, 'sawtooth', 0.05);
   }

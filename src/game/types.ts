@@ -223,6 +223,100 @@ export interface CraftingRecipe {
   requiresFurnace?: boolean;
 }
 
+export type PlayableCharacterId = 'explorer' | 'miner' | 'warrior' | 'ranger' | 'arcane';
+
+export interface PlayableCharacterDef {
+  id: PlayableCharacterId;
+  name: string;
+  role: string;
+  summary: string;
+  accentColor: string;
+  maxHp: number;
+  moveSpeedMult: number;
+  jumpMult: number;
+  miningSpeedMult: number;
+  meleeDamageMult: number;
+  reachBonusTiles: number;
+}
+
+export const SELECTED_CHARACTER_STORAGE_KEY = 'terrarialite_selected_character_v1';
+
+export const PLAYABLE_CHARACTERS: PlayableCharacterDef[] = [
+  {
+    id: 'explorer',
+    name: 'Explorador',
+    role: 'Aventurero Versátil',
+    summary: 'Equilibrado para construir, explorar cavernas y combatir sin penalizaciones.',
+    accentColor: '#3b82f6',
+    maxHp: 100,
+    moveSpeedMult: 1.0,
+    jumpMult: 1.0,
+    miningSpeedMult: 1.0,
+    meleeDamageMult: 1.0,
+    reachBonusTiles: 0,
+  },
+  {
+    id: 'miner',
+    name: 'Minero',
+    role: 'Excavador Subterráneo',
+    summary: 'Pica bloques mucho más rápido, resiste más golpes y alcanza vetas lejanas.',
+    accentColor: '#f59e0b',
+    maxHp: 110,
+    moveSpeedMult: 0.96,
+    jumpMult: 0.98,
+    miningSpeedMult: 1.32,
+    meleeDamageMult: 0.95,
+    reachBonusTiles: 0.5,
+  },
+  {
+    id: 'warrior',
+    name: 'Guerrero',
+    role: 'Vanguardia de Acero',
+    summary: 'Mayor vitalidad y golpes cuerpo a cuerpo devastadores frente a jefes nocturnos.',
+    accentColor: '#ef4444',
+    maxHp: 125,
+    moveSpeedMult: 0.95,
+    jumpMult: 0.97,
+    miningSpeedMult: 0.95,
+    meleeDamageMult: 1.2,
+    reachBonusTiles: 0,
+  },
+  {
+    id: 'ranger',
+    name: 'Rastreador',
+    role: 'Explorador Ágil',
+    summary: 'Corre y salta con gran agilidad para esquivar emboscadas y recorrer cuevas.',
+    accentColor: '#10b981',
+    maxHp: 95,
+    moveSpeedMult: 1.16,
+    jumpMult: 1.1,
+    miningSpeedMult: 1.05,
+    meleeDamageMult: 0.95,
+    reachBonusTiles: 0.5,
+  },
+  {
+    id: 'arcane',
+    name: 'Arcano',
+    role: 'Erudito Místico',
+    summary: 'Alcance extendido para minar y construir a distancia con daño místico adicional.',
+    accentColor: '#a855f7',
+    maxHp: 95,
+    moveSpeedMult: 1.04,
+    jumpMult: 1.04,
+    miningSpeedMult: 1.12,
+    meleeDamageMult: 1.1,
+    reachBonusTiles: 1.0,
+  },
+];
+
+export const CHARACTER_DEFS: Record<PlayableCharacterId, PlayableCharacterDef> = {
+  explorer: PLAYABLE_CHARACTERS[0],
+  miner: PLAYABLE_CHARACTERS[1],
+  warrior: PLAYABLE_CHARACTERS[2],
+  ranger: PLAYABLE_CHARACTERS[3],
+  arcane: PLAYABLE_CHARACTERS[4],
+};
+
 export interface PlayerState {
   x: number;
   y: number;
@@ -350,6 +444,7 @@ export interface DroppedItem {
   vx: number;
   vy: number;
   age: number;
+  pickupDelay?: number;
 }
 
 export interface Particle {
@@ -361,11 +456,27 @@ export interface Particle {
   maxLife: number;
   color: string;
   size: number;
+  gravity?: number;
+  drag?: number;
+  glow?: boolean;
+  shape?: 'square' | 'spark';
+}
+
+export interface ImpactRing {
+  x: number;
+  y: number;
+  radius: number;
+  maxRadius: number;
+  life: number;
+  maxLife: number;
+  color: string;
+  lineWidth?: number;
 }
 
 export interface FloatingText {
   x: number;
   y: number;
+  vx?: number;
   vy: number;
   text: string;
   color: string;
@@ -378,6 +489,7 @@ export type GameScreenState = 'TITLE_MENU' | 'PLAYING' | 'SCREAMER' | 'GAME_OVER
 export interface HudSnapshot {
   hp: number;
   maxHp: number;
+  characterId: PlayableCharacterId;
   selectedSlot: number;
   inventory: InventorySlot[];
   armor: EquippedArmor;
@@ -396,6 +508,18 @@ export interface HudSnapshot {
   zoom: number;
 }
 
+export interface SerializedDroppedItem {
+  itemId: ItemId;
+  count: number;
+  atk?: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  age: number;
+  pickupDelay?: number;
+}
+
 export interface SerializedWorld {
   version: number;
   seed: number;
@@ -405,6 +529,8 @@ export interface SerializedWorld {
   wallsRle: number[]; // [wallId, count, ...]
   chests?: Record<string, InventorySlot[]>;
   armor?: EquippedArmor;
+  characterId?: PlayableCharacterId;
+  droppedItems?: SerializedDroppedItem[];
   player: {
     x: number;
     y: number;
@@ -417,6 +543,32 @@ export interface SerializedWorld {
   timeOfDay: number;
   dayCount: number;
   savedAt: number;
+}
+
+const VALUABLE_MATERIAL_IDS = new Set<ItemId>([
+  'copper_block',
+  'iron_block',
+  'gold_ore',
+  'gold_ingot',
+  'gold_block',
+  'diamond',
+  'diamond_block',
+  'obsidian',
+]);
+
+export function isValuableItem(itemId: ItemId | null | undefined): boolean {
+  if (!itemId) return false;
+  const def = ITEM_DEFS[itemId];
+  if (!def) return false;
+  if (
+    def.category === 'sword' ||
+    def.category === 'pickaxe' ||
+    def.category === 'axe' ||
+    def.category === 'armor'
+  ) {
+    return true;
+  }
+  return VALUABLE_MATERIAL_IDS.has(itemId);
 }
 
 export const TILE_DEFS: Record<TileId, TileDef> = {

@@ -4,6 +4,7 @@ import {
   AnimalEntity,
   AnimalKind,
   ArmorSlotType,
+  CHARACTER_DEFS,
   CHEST_SIZE,
   CRAFTING_RECIPES,
   CraftingRecipe,
@@ -19,12 +20,16 @@ import {
   HudSnapshot,
   INVENTORY_SIZE,
   ITEM_DEFS,
+  ImpactRing,
   InventorySlot,
   ItemId,
   MAX_REACH_TILES,
   MAX_STACK,
   Particle,
+  PlayableCharacterDef,
+  PlayableCharacterId,
   PlayerState,
+  SELECTED_CHARACTER_STORAGE_KEY,
   SerializedWorld,
   SlimeVariant,
   TILE_DEFS,
@@ -95,6 +100,7 @@ export class GameEngine {
   private lastAmbientLight = -1;
 
   public player: PlayerState;
+  public characterId: PlayableCharacterId = 'explorer';
   public inventory: InventorySlot[];
   public selectedSlot = 0;
   public inventoryOpen = false;
@@ -105,6 +111,7 @@ export class GameEngine {
   public animals: AnimalEntity[] = [];
   public droppedItems: DroppedItem[] = [];
   public particles: Particle[] = [];
+  public impactRings: ImpactRing[] = [];
   public floatingTexts: FloatingText[] = [];
 
   private nextEntityId = 1;
@@ -140,6 +147,16 @@ export class GameEngine {
     boots: null,
   };
 
+  // Animación y física de movimiento del jugador
+  private playerSquashX = 1;
+  private playerSquashY = 1;
+  private playerLeanAngle = 0;
+  private coyoteTimer = 0;
+  private jumpBufferTimer = 0;
+  private stepDustTimer = 0;
+  private hitStopTimer = 0;
+  private ambientParticleTimer = 0;
+
   // Minería actual y feel
   private miningTileX = -1;
   private miningTileY = -1;
@@ -154,6 +171,8 @@ export class GameEngine {
   private activeSwingDamage = 0;
   private activeSwingKnockback = 0;
   private activeSwingIsMelee = false;
+  private swingTrailColor = '#fef08a';
+  private swingTrailGlow = 'rgba(254, 240, 138, 0.32)';
   private cameraShakeTimer = 0;
   private cameraShakeIntensity = 0;
   private blockPulses: { tx: number; ty: number; timer: number; maxTimer: number }[] = [];
@@ -187,6 +206,7 @@ export class GameEngine {
     this.lightGrid = new Uint8Array(WORLD_WIDTH * WORLD_HEIGHT);
     this.lightQueue = new Int32Array(WORLD_WIDTH * WORLD_HEIGHT * 2);
 
+    this.characterId = this.loadSelectedCharacterFromStorage();
     this.inventory = createInitialInventory();
     this.player = this.createDefaultPlayer(WORLD_WIDTH / 2, 34);
 
@@ -195,9 +215,69 @@ export class GameEngine {
     }
   }
 
+  private isValidCharacterId(id: unknown): id is PlayableCharacterId {
+    return typeof id === 'string' && Object.prototype.hasOwnProperty.call(CHARACTER_DEFS, id);
+  }
+
+  private loadSelectedCharacterFromStorage(): PlayableCharacterId {
+    if (typeof window === 'undefined') return 'explorer';
+    try {
+      const saved = window.localStorage.getItem(SELECTED_CHARACTER_STORAGE_KEY);
+      if (this.isValidCharacterId(saved)) {
+        return saved;
+      }
+    } catch {
+      // Ignorar errores de lectura en almacenamiento local
+    }
+    return 'explorer';
+  }
+
+  private saveSelectedCharacterToStorage(id: PlayableCharacterId) {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem(SELECTED_CHARACTER_STORAGE_KEY, id);
+    } catch {
+      // Ignorar errores de escritura en almacenamiento local
+    }
+  }
+
+  public getCharacterDef(): PlayableCharacterDef {
+    return CHARACTER_DEFS[this.characterId] ?? CHARACTER_DEFS.explorer;
+  }
+
+  public setCharacter(id: PlayableCharacterId, fromGameplay = true) {
+    if (!this.isValidCharacterId(id)) return;
+    const prevMaxHp = Math.max(1, this.player.maxHp);
+    const prevRatio = Math.max(0, Math.min(1, this.player.hp / prevMaxHp));
+
+    this.characterId = id;
+    this.saveSelectedCharacterToStorage(id);
+
+    const nextDef = this.getCharacterDef();
+    this.player.maxHp = nextDef.maxHp;
+    this.player.hp = Math.max(1, Math.min(nextDef.maxHp, Math.round(prevRatio * nextDef.maxHp)));
+
+    if (fromGameplay) {
+      const pcx = this.player.x + this.player.width / 2;
+      const pcy = this.player.y + this.player.height / 2;
+      this.spawnBurstParticles(pcx, pcy, nextDef.accentColor, 14);
+      this.spawnImpactRing(pcx, pcy, 28, nextDef.accentColor, 2.5);
+      this.addFloatingText(pcx, this.player.y - 12, nextDef.name, nextDef.accentColor);
+      soundEngine.playPlace();
+      this.saveToStorage();
+    } else {
+      if (typeof window !== 'undefined' && window.localStorage.getItem(SAVE_STORAGE_KEY)) {
+        this.saveToStorage();
+      } else {
+        this.emitHudSnapshot();
+      }
+    }
+  }
+
   private createDefaultPlayer(tileX: number, tileY: number): PlayerState {
     const px = tileX * TILE_SIZE + 2;
     const py = tileY * TILE_SIZE - 12;
+    const charDef = this.getCharacterDef();
     return {
       x: px,
       y: py,
@@ -205,8 +285,8 @@ export class GameEngine {
       vy: 0,
       width: 18,
       height: 34,
-      hp: 100,
-      maxHp: 100,
+      hp: charDef.maxHp,
+      maxHp: charDef.maxHp,
       facing: 1,
       onGround: false,
       walkCycle: 0,
@@ -237,6 +317,7 @@ export class GameEngine {
     this.animals = [];
     this.droppedItems = [];
     this.particles = [];
+    this.impactRings = [];
     this.floatingTexts = [];
     this.blockPulses = [];
     this.collapseQueue = [];
@@ -244,6 +325,12 @@ export class GameEngine {
     this.foodCooldown = 0;
     this.playerBurnTimer = 0;
     this.playerLavaCooldown = 0;
+    this.playerSquashX = 1;
+    this.playerSquashY = 1;
+    this.playerLeanAngle = 0;
+    this.coyoteTimer = 0;
+    this.jumpBufferTimer = 0;
+    this.hitStopTimer = 0;
     this.timeOfDay = 0.38;
     this.dayCount = 1;
     this.lightDirty = true;
@@ -263,6 +350,10 @@ export class GameEngine {
     this.player.invulnTimer = 1.5;
     this.playerBurnTimer = 0;
     this.playerLavaCooldown = 0;
+    this.playerSquashX = 1;
+    this.playerSquashY = 1;
+    this.playerLeanAngle = 0;
+    this.hitStopTimer = 0;
     this.enemies = this.enemies.filter((e) => {
       const dx = e.x - this.player.x;
       const dy = e.y - this.player.y;
@@ -284,6 +375,7 @@ export class GameEngine {
         wallsRle: encodeRle(this.walls),
         chests: this.chests,
         armor: this.armor,
+        characterId: this.characterId,
         player: {
           x: this.player.x,
           y: this.player.y,
@@ -293,6 +385,17 @@ export class GameEngine {
         },
         inventory: this.inventory,
         selectedSlot: this.selectedSlot,
+        droppedItems: this.droppedItems.slice(-120).map((d) => ({
+          itemId: d.itemId,
+          count: d.count,
+          atk: d.atk,
+          x: d.x,
+          y: d.y,
+          vx: d.vx,
+          vy: d.vy,
+          age: d.age,
+          pickupDelay: d.pickupDelay,
+        })),
         timeOfDay: this.timeOfDay,
         dayCount: this.dayCount,
         savedAt: now,
@@ -332,7 +435,11 @@ export class GameEngine {
           if (Array.isArray(slots)) {
             const normalized: InventorySlot[] = slots
               .slice(0, CHEST_SIZE)
-              .map((s) => ({ itemId: s?.itemId ?? null, count: s?.count ?? 0 }));
+              .map((s) => ({
+                itemId: s?.itemId ?? null,
+                count: s?.count ?? 0,
+                ...(s?.atk !== undefined ? { atk: s.atk } : {}),
+              }));
             while (normalized.length < CHEST_SIZE) {
               normalized.push({ itemId: null, count: 0 });
             }
@@ -343,12 +450,43 @@ export class GameEngine {
       this.activeChestKey = null;
       this.enemies = [];
       this.animals = [];
+      this.droppedItems = Array.isArray(data.droppedItems)
+        ? data.droppedItems
+            .filter((d) => d && d.itemId && ITEM_DEFS[d.itemId] && d.count > 0)
+            .slice(-120)
+            .map((d) => ({
+              id: this.nextEntityId++,
+              itemId: d.itemId,
+              count: d.count,
+              atk: d.atk,
+              x: d.x,
+              y: d.y,
+              vx: d.vx ?? 0,
+              vy: d.vy ?? 0,
+              age: d.age ?? 0,
+              pickupDelay: d.pickupDelay ?? 0.18,
+            }))
+        : [];
       this.foodCooldown = 0;
       this.armor = {
         helmet: data.armor?.helmet && ITEM_DEFS[data.armor.helmet] ? data.armor.helmet : null,
         chestplate: data.armor?.chestplate && ITEM_DEFS[data.armor.chestplate] ? data.armor.chestplate : null,
         boots: data.armor?.boots && ITEM_DEFS[data.armor.boots] ? data.armor.boots : null,
       };
+
+      const storedCharacter = this.loadSelectedCharacterFromStorage();
+      const hasExplicitStoredChar =
+        typeof window !== 'undefined' &&
+        this.isValidCharacterId(window.localStorage.getItem(SELECTED_CHARACTER_STORAGE_KEY));
+      if (hasExplicitStoredChar) {
+        this.characterId = storedCharacter;
+      } else if (this.isValidCharacterId(data.characterId)) {
+        this.characterId = data.characterId;
+        this.saveSelectedCharacterToStorage(data.characterId);
+      } else {
+        this.characterId = 'explorer';
+      }
+      const charDef = this.getCharacterDef();
 
       this.inventory = data.inventory.slice(0, INVENTORY_SIZE);
       while (this.inventory.length < INVENTORY_SIZE) {
@@ -359,7 +497,8 @@ export class GameEngine {
         ...this.createDefaultPlayer(WORLD_WIDTH / 2, 34),
         x: data.player.x,
         y: data.player.y,
-        hp: Math.max(1, Math.min(100, data.player.hp || 100)),
+        hp: Math.max(1, Math.min(charDef.maxHp, data.player.hp || charDef.maxHp)),
+        maxHp: charDef.maxHp,
         spawnX: data.player.spawnX,
         spawnY: data.player.spawnY,
       };
@@ -519,10 +658,8 @@ export class GameEngine {
     if (down) {
       this.keys.add(code);
       if (code === 'Space' || code === 'KeyW' || code === 'ArrowUp') {
-        if (!this.jumpHeld && this.player.onGround && !this.inventoryOpen) {
-          this.player.vy = -445;
-          this.player.onGround = false;
-          soundEngine.playJump();
+        if (!this.jumpHeld && !this.inventoryOpen) {
+          this.jumpBufferTimer = 0.12;
         }
         this.jumpHeld = true;
       }
@@ -578,10 +715,8 @@ export class GameEngine {
 
   public setTouchJump(down: boolean) {
     if (down) {
-      if (!this.touchJumpHeld && this.player.onGround && !this.inventoryOpen) {
-        this.player.vy = -445;
-        this.player.onGround = false;
-        soundEngine.playJump();
+      if (!this.touchJumpHeld && !this.inventoryOpen) {
+        this.jumpBufferTimer = 0.12;
       }
       this.touchJumpHeld = true;
     } else {
@@ -974,6 +1109,115 @@ export class GameEngine {
     }
   }
 
+  public dropInventoryItem(slotIndex = this.selectedSlot, dropAll = false): boolean {
+    if (slotIndex < 0 || slotIndex >= INVENTORY_SIZE) return false;
+    const slot = this.inventory[slotIndex];
+    if (!slot.itemId || slot.count <= 0) return false;
+
+    const def = ITEM_DEFS[slot.itemId];
+    const qty = dropAll || !def.stackable ? slot.count : 1;
+    const pcx = this.player.x + this.player.width / 2;
+    const pcy = this.player.y + this.player.height / 2;
+    const throwDir: 1 | -1 = !this.inventoryOpen
+      ? Math.cos(this.player.aimAngle) >= 0
+        ? 1
+        : -1
+      : this.player.facing;
+    this.player.facing = throwDir;
+
+    this.spawnDroppedItem(slot.itemId, qty, pcx + throwDir * 10, pcy - 4, slot.atk, {
+      vx: throwDir * (165 + Math.random() * 35),
+      vy: -165 - Math.random() * 30,
+      pickupDelay: 0.9,
+    });
+
+    slot.count -= qty;
+    if (slot.count <= 0) {
+      slot.itemId = null;
+      slot.count = 0;
+      slot.atk = undefined;
+    }
+
+    soundEngine.playDrop();
+    this.saveToStorage();
+    this.emitHudSnapshot();
+    return true;
+  }
+
+  public dropChestItem(chestIdx: number, dropAll = false): boolean {
+    if (!this.activeChestKey || chestIdx < 0 || chestIdx >= CHEST_SIZE) return false;
+    const chest = this.getOrCreateChestSlots(this.activeChestKey);
+    const slot = chest[chestIdx];
+    if (!slot.itemId || slot.count <= 0) return false;
+
+    const def = ITEM_DEFS[slot.itemId];
+    const qty = dropAll || !def.stackable ? slot.count : 1;
+    const pcx = this.player.x + this.player.width / 2;
+    const pcy = this.player.y + this.player.height / 2;
+    const throwDir = this.player.facing;
+
+    this.spawnDroppedItem(slot.itemId, qty, pcx + throwDir * 10, pcy - 4, slot.atk, {
+      vx: throwDir * (165 + Math.random() * 35),
+      vy: -165 - Math.random() * 30,
+      pickupDelay: 0.9,
+    });
+
+    slot.count -= qty;
+    if (slot.count <= 0) {
+      slot.itemId = null;
+      slot.count = 0;
+      slot.atk = undefined;
+    }
+
+    soundEngine.playDrop();
+    this.saveToStorage();
+    this.emitHudSnapshot();
+    return true;
+  }
+
+  public trashInventoryItem(slotIndex: number): boolean {
+    if (slotIndex < 0 || slotIndex >= INVENTORY_SIZE) return false;
+    const slot = this.inventory[slotIndex];
+    if (!slot.itemId || slot.count <= 0) return false;
+
+    slot.itemId = null;
+    slot.count = 0;
+    slot.atk = undefined;
+
+    soundEngine.playTrash();
+    this.addFloatingText(
+      this.player.x + this.player.width / 2,
+      this.player.y - 10,
+      'Descartado',
+      '#94a3b8'
+    );
+    this.saveToStorage();
+    this.emitHudSnapshot();
+    return true;
+  }
+
+  public trashChestItem(chestIdx: number): boolean {
+    if (!this.activeChestKey || chestIdx < 0 || chestIdx >= CHEST_SIZE) return false;
+    const chest = this.getOrCreateChestSlots(this.activeChestKey);
+    const slot = chest[chestIdx];
+    if (!slot.itemId || slot.count <= 0) return false;
+
+    slot.itemId = null;
+    slot.count = 0;
+    slot.atk = undefined;
+
+    soundEngine.playTrash();
+    this.addFloatingText(
+      this.player.x + this.player.width / 2,
+      this.player.y - 10,
+      'Descartado',
+      '#94a3b8'
+    );
+    this.saveToStorage();
+    this.emitHudSnapshot();
+    return true;
+  }
+
   public consumeFoodItem(slotIndex = this.selectedSlot): boolean {
     if (slotIndex < 0 || slotIndex >= INVENTORY_SIZE) return false;
     const slot = this.inventory[slotIndex];
@@ -1272,6 +1516,30 @@ export class GameEngine {
     return false;
   }
 
+  private getWeaponVfxPalette(itemDef: (typeof ITEM_DEFS)[ItemId]): {
+    edge: string;
+    glow: string;
+    spark: string;
+  } {
+    switch (itemDef.toolMaterial) {
+      case 'obsidian':
+        return { edge: '#e9d5ff', glow: 'rgba(168, 85, 247, 0.36)', spark: '#c084fc' };
+      case 'diamond':
+        return { edge: '#cffafe', glow: 'rgba(34, 211, 238, 0.36)', spark: '#22d3ee' };
+      case 'iron':
+        return { edge: '#f8fafc', glow: 'rgba(203, 213, 225, 0.34)', spark: '#e2e8f0' };
+      case 'gold':
+        return { edge: '#fef08a', glow: 'rgba(250, 204, 21, 0.36)', spark: '#facc15' };
+      case 'copper':
+        return { edge: '#fed7aa', glow: 'rgba(249, 115, 22, 0.35)', spark: '#fb923c' };
+      default:
+        if (itemDef.id.startsWith('stone_')) {
+          return { edge: '#e2e8f0', glow: 'rgba(148, 163, 184, 0.30)', spark: '#cbd5e1' };
+        }
+        return { edge: '#fef9c3', glow: 'rgba(253, 224, 71, 0.30)', spark: '#fde68a' };
+    }
+  }
+
   private startMeleeSwing(itemDef: (typeof ITEM_DEFS)[ItemId]) {
     this.updateAimAngle();
     const cooldown = itemDef.attackCooldown ?? 0.28;
@@ -1284,10 +1552,15 @@ export class GameEngine {
     this.miningTileY = -1;
 
     const activeSlot = this.inventory[this.selectedSlot];
+    const palette = this.getWeaponVfxPalette(itemDef);
+    const charDef = this.getCharacterDef();
+    const rawDamage =
+      getSlotMeleeDamage(activeSlot) || itemDef.meleeDamage || itemDef.power || 12;
     this.currentSwingId += 1;
     this.activeSwingIsMelee = true;
-    this.activeSwingDamage =
-      getSlotMeleeDamage(activeSlot) || itemDef.meleeDamage || itemDef.power || 12;
+    this.swingTrailColor = palette.edge;
+    this.swingTrailGlow = palette.glow;
+    this.activeSwingDamage = Math.max(1, Math.round(rawDamage * charDef.meleeDamageMult));
     this.activeSwingKnockback = itemDef.knockback ?? 230;
 
     this.player.swingAimAngle = this.player.aimAngle;
@@ -1296,6 +1569,33 @@ export class GameEngine {
     this.player.swingDuration = swingDuration;
     this.player.swingTimer = swingDuration;
     this.player.facing = Math.cos(this.player.swingAimAngle) >= 0 ? 1 : -1;
+
+    // Micro impulso visual de ataque (squash/stretch al lanzar el tajo)
+    this.playerSquashX = 1.1;
+    this.playerSquashY = 0.92;
+
+    // Chispas ligeras siguiendo el arco del filo
+    const pcx = this.player.x + this.player.width / 2;
+    const pcy = this.player.y + this.player.height / 2;
+    const arcRadius = this.player.swingRangePx * 0.72;
+    for (let i = 0; i < 4; i++) {
+      const a = this.player.swingAimAngle + (Math.random() - 0.5) * this.player.swingArcRad * 0.8;
+      const spd = 75 + Math.random() * 65;
+      this.particles.push({
+        x: pcx + Math.cos(a) * arcRadius,
+        y: pcy + Math.sin(a) * arcRadius,
+        vx: Math.cos(a) * spd,
+        vy: Math.sin(a) * spd,
+        life: 0.14 + Math.random() * 0.08,
+        maxLife: 0.22,
+        color: palette.spark,
+        size: 3,
+        gravity: 90,
+        drag: 0.88,
+        glow: true,
+        shape: 'spark',
+      });
+    }
 
     soundEngine.playSwing();
     this.evaluateActiveMeleeHits();
@@ -1307,6 +1607,7 @@ export class GameEngine {
     const pcx = this.player.x + this.player.width / 2;
     const pcy = this.player.y + this.player.height / 2;
     let landedHit = false;
+    let killedTarget = false;
 
     for (const enemy of this.enemies) {
       if (enemy.lastHitSwingId === this.currentSwingId || enemy.hitCooldown > 0) {
@@ -1333,13 +1634,17 @@ export class GameEngine {
             : -1;
 
         enemy.hp -= this.activeSwingDamage;
-        enemy.hitFlash = 0.08; // 80ms hit-flash blanco
-        enemy.stunTimer = 0.26;
+        enemy.hitFlash = 0.095;
+        enemy.stunTimer = 0.28;
         enemy.hitCooldown = this.player.swingDuration;
         enemy.lastHitSwingId = this.currentSwingId;
         enemy.vx = knockDir * this.activeSwingKnockback;
         enemy.vy = Math.min(enemy.vy, -195);
         enemy.onGround = false;
+
+        if (enemy.hp <= 0) {
+          killedTarget = true;
+        }
 
         if (
           enemy.kind === 'explosive_zombie' &&
@@ -1362,12 +1667,16 @@ export class GameEngine {
             : enemy.variant === 'cave'
             ? '#d8b4fe'
             : '#86efac';
-        this.spawnBurstParticles(ecx, ecy, hitColor, 8);
+
+        this.spawnBurstParticles(ecx, ecy, hitColor, 7);
+        this.spawnDirectionalSparks(ecx, ecy, knockDir, this.swingTrailColor, 7);
+        this.spawnImpactRing(ecx, ecy, enemy.hp <= 0 ? 30 : 22, this.swingTrailColor, 2.5);
         this.addFloatingText(
           ecx + (Math.random() - 0.5) * 14,
           enemy.y - 8,
           `-${this.activeSwingDamage}`,
-          '#fef08a'
+          '#fef08a',
+          knockDir * 24
         );
       }
     }
@@ -1399,7 +1708,7 @@ export class GameEngine {
             : -1;
 
         animal.hp -= this.activeSwingDamage;
-        animal.hitFlash = 0.08;
+        animal.hitFlash = 0.095;
         animal.stunTimer = 0.22;
         animal.hitCooldown = this.player.swingDuration;
         animal.lastHitSwingId = this.currentSwingId;
@@ -1410,22 +1719,27 @@ export class GameEngine {
         animal.fleeTimer = 2.8;
         animal.walkDir = knockDir;
         animal.facing = knockDir;
+        if (animal.hp <= 0) killedTarget = true;
 
         landedHit = true;
-        this.spawnBurstParticles(acx, acy, '#fda4af', 7);
+        this.spawnBurstParticles(acx, acy, '#fda4af', 6);
+        this.spawnDirectionalSparks(acx, acy, knockDir, this.swingTrailColor, 5);
+        this.spawnImpactRing(acx, acy, 20, '#fda4af', 2);
         this.addFloatingText(
           acx + (Math.random() - 0.5) * 12,
           animal.y - 8,
           `-${this.activeSwingDamage}`,
-          '#fef08a'
+          '#fef08a',
+          knockDir * 22
         );
       }
     }
 
     if (landedHit) {
       soundEngine.playHit();
-      this.cameraShakeIntensity = 2.6;
-      this.cameraShakeTimer = 0.1;
+      this.cameraShakeIntensity = killedTarget ? 3.8 : 2.6;
+      this.cameraShakeTimer = killedTarget ? 0.13 : 0.095;
+      this.hitStopTimer = Math.max(this.hitStopTimer, killedTarget ? 0.042 : 0.025);
       this.cleanupDeadEnemies();
       this.cleanupDeadAnimals();
     }
@@ -1553,13 +1867,20 @@ export class GameEngine {
     const defense = this.getTotalDefense();
     const finalDmg = Math.max(1, Math.round(rawDamage - defense * 0.6));
     const pcx = this.player.x + this.player.width / 2;
+    const pcy = this.player.y + this.player.height / 2;
 
     this.player.hp = Math.max(0, this.player.hp - finalDmg);
     this.player.invulnTimer = 0.9;
     this.player.vx = knockDir * knockX;
     this.player.vy = knockY;
+    this.playerSquashX = 0.82;
+    this.playerSquashY = 1.2;
+    this.cameraShakeIntensity = 4.2;
+    this.cameraShakeTimer = 0.14;
+    this.spawnDirectionalSparks(pcx, pcy, knockDir, '#f87171', 8);
+    this.spawnImpactRing(pcx, pcy, 26, '#f87171', 2.5);
     soundEngine.playHurt();
-    this.addFloatingText(pcx, this.player.y - 8, `-${finalDmg}`, '#f87171');
+    this.addFloatingText(pcx, this.player.y - 8, `-${finalDmg}`, '#f87171', knockDir * 24);
     this.emitHudSnapshot();
 
     if (this.player.hp <= 0) {
@@ -1605,7 +1926,8 @@ export class GameEngine {
     const distTiles = Math.hypot(tcx - pcx, tcy - pcy) / TILE_SIZE;
 
     const inBounds = tx >= 0 && tx < WORLD_WIDTH && ty >= 0 && ty < WORLD_HEIGHT;
-    return { tx, ty, inReach: inBounds && distTiles <= MAX_REACH_TILES };
+    const maxReach = MAX_REACH_TILES + this.getCharacterDef().reachBonusTiles;
+    return { tx, ty, inReach: inBounds && distTiles <= maxReach };
   }
 
   // Smart Cursor: selecciona automáticamente el recurso más útil dentro de un radio de 16px del puntero
@@ -1670,7 +1992,8 @@ export class GameEngine {
 
         const tcx = cx * TILE_SIZE + TILE_SIZE / 2;
         const tcy = cy * TILE_SIZE + TILE_SIZE / 2;
-        if (Math.hypot(tcx - pcx, tcy - pcy) / TILE_SIZE > MAX_REACH_TILES) continue;
+        const maxReach = MAX_REACH_TILES + this.getCharacterDef().reachBonusTiles;
+        if (Math.hypot(tcx - pcx, tcy - pcy) / TILE_SIZE > maxReach) continue;
 
         const nearestX = Math.max(cx * TILE_SIZE, Math.min(wx, (cx + 1) * TILE_SIZE));
         const nearestY = Math.max(cy * TILE_SIZE, Math.min(wy, (cy + 1) * TILE_SIZE));
@@ -1780,7 +2103,14 @@ export class GameEngine {
     return false;
   }
 
-  private spawnDroppedItem(itemId: ItemId, count: number, x: number, y: number, atk?: number) {
+  private spawnDroppedItem(
+    itemId: ItemId,
+    count: number,
+    x: number,
+    y: number,
+    atk?: number,
+    options?: { vx?: number; vy?: number; pickupDelay?: number }
+  ) {
     this.droppedItems.push({
       id: this.nextEntityId++,
       itemId,
@@ -1788,10 +2118,74 @@ export class GameEngine {
       atk,
       x: x - 8,
       y: y - 8,
-      vx: (Math.random() - 0.5) * 90,
-      vy: -140 - Math.random() * 60,
+      vx: options?.vx ?? (Math.random() - 0.5) * 90,
+      vy: options?.vy ?? -140 - Math.random() * 60,
       age: 0,
+      pickupDelay: options?.pickupDelay ?? 0.18,
     });
+  }
+
+  private spawnDirectionalSparks(
+    x: number,
+    y: number,
+    dirX: number,
+    color: string,
+    count: number
+  ) {
+    for (let i = 0; i < count; i++) {
+      const spreadY = (Math.random() - 0.5) * 180 - 40;
+      const spdX = dirX * (135 + Math.random() * 145);
+      this.particles.push({
+        x,
+        y,
+        vx: spdX,
+        vy: spreadY,
+        life: 0.18 + Math.random() * 0.16,
+        maxLife: 0.34,
+        color: i % 3 === 0 ? '#ffffff' : color,
+        size: 3 + Math.floor(Math.random() * 2),
+        gravity: 230,
+        drag: 0.9,
+        glow: true,
+        shape: 'spark',
+      });
+    }
+  }
+
+  private spawnImpactRing(
+    x: number,
+    y: number,
+    maxRadius: number,
+    color: string,
+    lineWidth = 2
+  ) {
+    this.impactRings.push({
+      x,
+      y,
+      radius: 4,
+      maxRadius,
+      life: 0.22,
+      maxLife: 0.22,
+      color,
+      lineWidth,
+    });
+  }
+
+  private spawnDustPuff(x: number, y: number, count: number, vxBias = 0) {
+    for (let i = 0; i < count; i++) {
+      this.particles.push({
+        x: x + (Math.random() - 0.5) * 10,
+        y: y - Math.random() * 2,
+        vx: vxBias + (Math.random() - 0.5) * 55,
+        vy: -18 - Math.random() * 35,
+        life: 0.2 + Math.random() * 0.14,
+        maxLife: 0.34,
+        color: Math.random() < 0.5 ? '#cbd5e1' : '#94a3b8',
+        size: 2 + Math.floor(Math.random() * 2),
+        gravity: 90,
+        drag: 0.9,
+      });
+    }
   }
 
   private spawnBurstParticles(x: number, y: number, color: string, count: number) {
@@ -1809,20 +2203,30 @@ export class GameEngine {
     }
   }
 
-  private addFloatingText(x: number, y: number, text: string, color: string) {
+  private addFloatingText(x: number, y: number, text: string, color: string, vx = 0) {
     this.floatingTexts.push({
       x,
       y,
-      vy: -38,
+      vx,
+      vy: -42,
       text,
       color,
-      life: 0.9,
-      maxLife: 0.9,
+      life: 0.88,
+      maxLife: 0.88,
     });
   }
 
   public update(dtRaw: number) {
     const dt = Math.min(0.05, dtRaw);
+
+    if (this.cameraShakeTimer > 0) this.cameraShakeTimer = Math.max(0, this.cameraShakeTimer - dt);
+
+    // Micro hit-stop de impacto cuerpo a cuerpo para mayor contundencia
+    if (this.hitStopTimer > 0) {
+      this.hitStopTimer = Math.max(0, this.hitStopTimer - dt);
+      this.updateEffects(dt * 0.45);
+      return;
+    }
 
     // Ciclo día/noche
     this.timeOfDay += dt / DAY_DURATION_SEC;
@@ -1842,7 +2246,6 @@ export class GameEngine {
     if (this.attackBufferTimer > 0) this.attackBufferTimer = Math.max(0, this.attackBufferTimer - dt);
     if (this.miningSwingCooldown > 0) this.miningSwingCooldown = Math.max(0, this.miningSwingCooldown - dt);
     if (this.miningBufferTimer > 0) this.miningBufferTimer = Math.max(0, this.miningBufferTimer - dt);
-    if (this.cameraShakeTimer > 0) this.cameraShakeTimer = Math.max(0, this.cameraShakeTimer - dt);
     if (this.digSoundCooldown > 0) this.digSoundCooldown -= dt;
     if (this.hintCooldown > 0) this.hintCooldown -= dt;
     if (this.foodCooldown > 0) this.foodCooldown = Math.max(0, this.foodCooldown - dt);
@@ -1867,15 +2270,27 @@ export class GameEngine {
       this.player.hp = Math.min(this.player.maxHp, this.player.hp + 2);
     }
 
+    // Coyote time y buffer de salto
+    if (this.player.onGround) {
+      this.coyoteTimer = 0.095;
+    } else {
+      this.coyoteTimer = Math.max(0, this.coyoteTimer - dt);
+    }
+    if (this.jumpBufferTimer > 0) {
+      this.jumpBufferTimer = Math.max(0, this.jumpBufferTimer - dt);
+    }
+
     // Movimiento horizontal del jugador (teclado + joystick circular táctil)
+    const charDef = this.getCharacterDef();
+    const maxWalkSpeed = 218 * charDef.moveSpeedMult;
     if (!this.inventoryOpen) {
       const moveLeft = this.keys.has('KeyA') || this.keys.has('ArrowLeft');
       const moveRight = this.keys.has('KeyD') || this.keys.has('ArrowRight');
       const kbDir = (moveRight ? 1 : 0) - (moveLeft ? 1 : 0);
       const moveAxis = kbDir !== 0 ? kbDir : this.touchMoveAxis;
 
-      const targetSpeed = moveAxis * 215;
-      const accel = this.player.onGround ? 1850 : 1200;
+      const targetSpeed = moveAxis * maxWalkSpeed;
+      const accel = (this.player.onGround ? 1950 : 1260) * charDef.moveSpeedMult;
       if (this.player.vx < targetSpeed) {
         this.player.vx = Math.min(targetSpeed, this.player.vx + accel * dt);
       } else if (this.player.vx > targetSpeed) {
@@ -1884,26 +2299,67 @@ export class GameEngine {
 
       if (Math.abs(moveAxis) > 0.05) {
         this.player.facing = moveAxis > 0 ? 1 : -1;
-        this.player.walkCycle += dt * 11 * Math.max(0.45, Math.abs(moveAxis));
+        this.player.walkCycle += dt * 11.5 * charDef.moveSpeedMult * Math.max(0.45, Math.abs(moveAxis));
+        if (this.player.onGround && Math.abs(this.player.vx) > 95) {
+          this.stepDustTimer -= dt;
+          if (this.stepDustTimer <= 0) {
+            this.stepDustTimer = 0.19;
+            this.spawnDustPuff(
+              this.player.x + this.player.width / 2 - this.player.facing * 4,
+              this.player.y + this.player.height,
+              2,
+              -this.player.facing * 26
+            );
+          }
+        }
       } else {
         this.player.walkCycle = 0;
+        this.stepDustTimer = 0;
       }
 
-      if (
-        (this.keys.has('Space') || this.keys.has('KeyW') || this.keys.has('ArrowUp') || this.touchJumpHeld) &&
-        this.player.onGround
-      ) {
-        this.player.vy = -445;
+      const holdingJump =
+        this.keys.has('Space') || this.keys.has('KeyW') || this.keys.has('ArrowUp') || this.touchJumpHeld;
+      if ((this.jumpBufferTimer > 0 || (holdingJump && this.player.onGround)) && this.coyoteTimer > 0) {
+        this.player.vy = -445 * charDef.jumpMult;
         this.player.onGround = false;
+        this.coyoteTimer = 0;
+        this.jumpBufferTimer = 0;
+        this.playerSquashX = 0.82;
+        this.playerSquashY = 1.22;
+        this.spawnDustPuff(this.player.x + this.player.width / 2, this.player.y + this.player.height, 5);
         soundEngine.playJump();
       }
     } else {
       this.player.vx *= 0.8;
     }
 
-    // Gravedad + colisión del jugador
+    // Gravedad + colisión del jugador + squash/stretch de aterrizaje
+    const wasOnGround = this.player.onGround;
+    const preLandingVy = this.player.vy;
     this.player.vy = Math.min(640, this.player.vy + 1220 * dt);
     this.moveWithCollision(this.player, dt);
+
+    if (!wasOnGround && this.player.onGround && preLandingVy > 130) {
+      const impact = Math.min(1, (preLandingVy - 120) / 420);
+      this.playerSquashX = 1 + 0.24 * impact;
+      this.playerSquashY = 1 - 0.21 * impact;
+      this.spawnDustPuff(
+        this.player.x + this.player.width / 2,
+        this.player.y + this.player.height,
+        Math.round(3 + impact * 6)
+      );
+      if (preLandingVy > 360) {
+        this.cameraShakeIntensity = Math.max(this.cameraShakeIntensity, 1.8);
+        this.cameraShakeTimer = Math.max(this.cameraShakeTimer, 0.07);
+      }
+    }
+
+    // Recuperación elástica de escala e inclinación dinámica al correr
+    const spring = Math.min(1, dt * 15);
+    this.playerSquashX += (1 - this.playerSquashX) * spring;
+    this.playerSquashY += (1 - this.playerSquashY) * spring;
+    const targetLean = Math.max(-0.11, Math.min(0.11, (this.player.vx / maxWalkSpeed) * 0.09));
+    this.playerLeanAngle += (targetLean - this.playerLeanAngle) * Math.min(1, dt * 14);
 
     // Contacto con Lava: 5 de daño por tick, partículas de chispas/humo y tinte de quemadura
     if (this.isOverlappingLava(this.player)) {
@@ -1961,8 +2417,9 @@ export class GameEngine {
     this.updateAnimals(dt);
     this.updateEnemies(dt);
 
-    // Actualizar partículas y textos flotantes
+    // Actualizar partículas, ondas de choque y textos flotantes + atmósfera
     this.updateEffects(dt);
+    this.updateAmbientAtmosphere(dt);
 
     // Cámara suave centrada en el jugador y limitada al mundo
     const targetCamX = this.player.x + this.player.width / 2 - this.viewW / 2;
@@ -2068,7 +2525,7 @@ export class GameEngine {
       return;
     }
 
-    // Calcular velocidad según herramienta (las Hachas usan su valor escalado de daño/poder)
+    // Calcular velocidad según herramienta y atributo de minado del personaje
     let speed = 1.0;
     if (itemDef) {
       if (itemDef.category === 'axe' && tileDef.preferredTool === 'axe') {
@@ -2079,6 +2536,7 @@ export class GameEngine {
         speed = 1.15;
       }
     }
+    speed *= this.getCharacterDef().miningSpeedMult;
 
     // Cambio suave de objetivo si el bloque anterior ya se rompió o movimos el cursor
     if (tx !== this.miningTileX || ty !== this.miningTileY) {
@@ -2214,7 +2672,7 @@ export class GameEngine {
       }
     }
 
-    // Micro-sacudido de cámara al romper bloques duros (piedra/minerales/obsidiana)
+    // Micro-sacudido de cámara + chispas al romper bloques duros (piedra/minerales/obsidiana)
     if (
       tile === TileId.STONE ||
       tile === TileId.COBBLE ||
@@ -2229,8 +2687,9 @@ export class GameEngine {
       tile === TileId.GOLD_BLOCK ||
       tile === TileId.DIAMOND_BLOCK
     ) {
-      this.cameraShakeIntensity = 1.9;
+      this.cameraShakeIntensity = 2.0;
       this.cameraShakeTimer = 0.08;
+      this.spawnImpactRing(cx, cy, 18, this.getTileParticleColor(tile), 1.8);
     }
 
     if (tile === TileId.LEAVES) {
@@ -2448,15 +2907,16 @@ export class GameEngine {
       const dcx = drop.x + 7;
       const dcy = drop.y + 7;
       const dist = Math.hypot(pcx - dcx, pcy - dcy);
+      const minPickupAge = drop.pickupDelay ?? 0.18;
 
       // Magnetismo suave hacia el jugador dentro del radio de recolección
-      if (drop.age > 0.18 && dist < magnetRadius) {
+      if (drop.age >= minPickupAge && dist < magnetRadius) {
         const pullSpeed = 240 + (magnetRadius - dist) * 2.8;
         drop.x += ((pcx - dcx) / Math.max(1, dist)) * pullSpeed * dt;
         drop.y += ((pcy - dcy) / Math.max(1, dist)) * pullSpeed * dt;
       }
 
-      if (drop.age > 0.18 && dist < 24) {
+      if (drop.age >= minPickupAge && dist < 24) {
         const picked = this.addItem(drop.itemId, drop.count, drop.atk);
         if (picked > 0) {
           soundEngine.playPickup();
@@ -2646,9 +3106,12 @@ export class GameEngine {
     this.cameraShakeIntensity = 7.5;
     this.cameraShakeTimer = 0.28;
 
-    this.spawnBurstParticles(ex, ey, '#f97316', 22);
-    this.spawnBurstParticles(ex, ey, '#fde047', 16);
-    this.spawnBurstParticles(ex, ey, '#475569', 14);
+    this.spawnBurstParticles(ex, ey, '#f97316', 20);
+    this.spawnBurstParticles(ex, ey, '#fde047', 14);
+    this.spawnBurstParticles(ex, ey, '#475569', 12);
+    this.spawnDirectionalSparks(ex, ey, 1, '#fde047', 6);
+    this.spawnDirectionalSparks(ex, ey, -1, '#fb923c', 6);
+    this.spawnImpactRing(ex, ey, blastRadiusPx, '#fb923c', 3.5);
 
     // Destrucción de bloques dentro del radio (protegiendo bedrock, cofres, camas y hornos)
     const centerTx = Math.floor(ex / TILE_SIZE);
@@ -3092,17 +3555,91 @@ export class GameEngine {
   private updateEffects(dt: number) {
     this.particles = this.particles.filter((p) => {
       p.life -= dt;
-      p.vy += 520 * dt;
+      const grav = p.gravity ?? 520;
+      p.vy += grav * dt;
+      if (p.drag !== undefined) {
+        const factor = Math.pow(p.drag, dt * 60);
+        p.vx *= factor;
+        p.vy *= factor;
+      }
       p.x += p.vx * dt;
       p.y += p.vy * dt;
       return p.life > 0;
     });
 
+    this.impactRings = this.impactRings.filter((r) => {
+      r.life -= dt;
+      const t = 1 - Math.max(0, r.life / r.maxLife);
+      r.radius = 4 + (r.maxRadius - 4) * (1 - Math.pow(1 - t, 2.5));
+      return r.life > 0;
+    });
+
     this.floatingTexts = this.floatingTexts.filter((ft) => {
       ft.life -= dt;
+      if (ft.vx) {
+        ft.x += ft.vx * dt;
+        ft.vx *= Math.pow(0.92, dt * 60);
+      }
       ft.y += ft.vy * dt;
+      ft.vy *= Math.pow(0.96, dt * 60);
       return ft.life > 0;
     });
+  }
+
+  private updateAmbientAtmosphere(dt: number) {
+    if (this.particles.length >= 165) return;
+    this.ambientParticleTimer -= dt;
+    if (this.ambientParticleTimer > 0) return;
+    this.ambientParticleTimer = 0.22;
+
+    const startTx = Math.max(1, Math.floor(this.camX / TILE_SIZE));
+    const endTx = Math.min(WORLD_WIDTH - 2, Math.ceil((this.camX + this.viewW) / TILE_SIZE));
+    const startTy = Math.max(1, Math.floor(this.camY / TILE_SIZE));
+    const endTy = Math.min(WORLD_HEIGHT - 2, Math.ceil((this.camY + this.viewH) / TILE_SIZE));
+
+    // Buscar una antorcha/horno/lava visible al azar para chispas ascendentes sutiles
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const rx = startTx + Math.floor(Math.random() * Math.max(1, endTx - startTx + 1));
+      const ry = startTy + Math.floor(Math.random() * Math.max(1, endTy - startTy + 1));
+      const tile = this.getTile(rx, ry);
+      if (tile === TileId.TORCH || tile === TileId.LAVA || tile === TileId.FURNACE) {
+        this.particles.push({
+          x: rx * TILE_SIZE + 6 + Math.random() * 12,
+          y: ry * TILE_SIZE + 4 + Math.random() * 8,
+          vx: (Math.random() - 0.5) * 18,
+          vy: -22 - Math.random() * 24,
+          life: 0.55 + Math.random() * 0.4,
+          maxLife: 0.95,
+          color: tile === TileId.LAVA ? '#fb923c' : '#fde047',
+          size: 2,
+          gravity: -28,
+          glow: true,
+        });
+        break;
+      }
+    }
+
+    // Luciérnagas en superficie durante el atardecer/noche
+    const isNightOrDusk = this.getAmbientSkyLight() <= 9;
+    if (isNightOrDusk && Math.random() < 0.65) {
+      const rx = startTx + Math.floor(Math.random() * Math.max(1, endTx - startTx + 1));
+      const ry = startTy + Math.floor(Math.random() * Math.max(1, Math.min(52, endTy) - startTy + 1));
+      if (ry < 52 && this.getTile(rx, ry) === TileId.AIR && this.getWall(rx, ry) === WallId.NONE) {
+        this.particles.push({
+          x: rx * TILE_SIZE + Math.random() * TILE_SIZE,
+          y: ry * TILE_SIZE + Math.random() * TILE_SIZE,
+          vx: (Math.random() - 0.5) * 20,
+          vy: (Math.random() - 0.5) * 14,
+          life: 1.4 + Math.random() * 0.9,
+          maxLife: 2.3,
+          color: '#bef264',
+          size: 2,
+          gravity: -4,
+          drag: 0.98,
+          glow: true,
+        });
+      }
+    }
   }
 
   public emitHudSnapshot() {
@@ -3117,6 +3654,7 @@ export class GameEngine {
     this.onHudUpdate({
       hp: Math.ceil(this.player.hp),
       maxHp: this.player.maxHp,
+      characterId: this.characterId,
       selectedSlot: this.selectedSlot,
       inventory: this.inventory.map((s) => ({ ...s })),
       armor: { ...this.armor },
@@ -3283,11 +3821,31 @@ export class GameEngine {
       }
     }
 
-    // 5. Ítems tirados en el mundo
+    // 5. Ítems tirados en el mundo (con sombra de contacto y halo sutil en ítems raros)
     for (const drop of this.droppedItems) {
       const bob = Math.sin(nowSec * 5 + drop.id) * 2;
       const sprite = this.atlas.items[drop.itemId];
       if (sprite) {
+        this.renderGroundShadow(ctx, drop.x + 7, drop.y + 14, 12);
+        const def = ITEM_DEFS[drop.itemId];
+        if (
+          def.toolMaterial === 'diamond' ||
+          def.toolMaterial === 'obsidian' ||
+          drop.itemId === 'diamond' ||
+          drop.itemId === 'obsidian' ||
+          drop.itemId === 'gold_ingot'
+        ) {
+          const pulse = 0.2 + Math.sin(nowSec * 6 + drop.id) * 0.08;
+          ctx.fillStyle =
+            def.toolMaterial === 'obsidian' || drop.itemId === 'obsidian'
+              ? `rgba(192, 132, 252, ${pulse.toFixed(2)})`
+              : def.toolMaterial === 'diamond' || drop.itemId === 'diamond'
+              ? `rgba(34, 211, 238, ${pulse.toFixed(2)})`
+              : `rgba(250, 204, 21, ${pulse.toFixed(2)})`;
+          ctx.beginPath();
+          ctx.arc(Math.round(drop.x + 7), Math.round(drop.y + 7 + bob), 10, 0, Math.PI * 2);
+          ctx.fill();
+        }
         ctx.drawImage(sprite, Math.round(drop.x - 2), Math.round(drop.y - 2 + bob), 18, 18);
       }
     }
@@ -3295,12 +3853,15 @@ export class GameEngine {
     // 6. Fauna pasiva (Vacas, Cerdos, Gallinas)
     for (const animal of this.animals) {
       const sprite = this.atlas.animals[animal.kind];
-      const hop = animal.walkCycle > 0 ? Math.abs(Math.sin(animal.walkCycle)) * 2 : 0;
+      const hop = animal.walkCycle > 0 ? Math.abs(Math.sin(animal.walkCycle)) * 2.4 : 0;
       const sprW = sprite.width;
       const sprH = sprite.height;
+      const hitJitter = animal.hitFlash > 0 ? (Math.random() - 0.5) * 3 : 0;
+
+      this.renderGroundShadow(ctx, animal.x + animal.width / 2, animal.y + animal.height, animal.width + 4);
 
       ctx.save();
-      ctx.translate(animal.x + animal.width / 2, animal.y + animal.height - hop);
+      ctx.translate(animal.x + animal.width / 2 + hitJitter, animal.y + animal.height - hop);
       ctx.scale(animal.facing, 1);
       if (animal.hitFlash > 0) {
         ctx.filter = 'brightness(0) invert(1)';
@@ -3322,12 +3883,16 @@ export class GameEngine {
 
     // 7. Enemigos (Slimes, Zombies, Zombies Explosivos y Entidades Aterradoras de Élite)
     for (const enemy of this.enemies) {
+      const hitJitter = enemy.hitFlash > 0 ? (Math.random() - 0.5) * 3 : 0;
+      this.renderGroundShadow(ctx, enemy.x + enemy.width / 2, enemy.y + enemy.height, enemy.width + 4);
+
       if (enemy.kind === 'slime') {
         const sprite = this.atlas.slimes[enemy.variant];
-        const stretchY = enemy.onGround ? 1 : 1.12;
-        const stretchX = enemy.onGround ? 1 : 0.92;
+        const idleSquish = enemy.onGround ? Math.sin(nowSec * 5 + enemy.id) * 0.05 : 0;
+        const stretchY = enemy.onGround ? 1 - idleSquish : 1.14;
+        const stretchX = enemy.onGround ? 1 + idleSquish : 0.88;
         ctx.save();
-        ctx.translate(enemy.x + enemy.width / 2, enemy.y + enemy.height);
+        ctx.translate(enemy.x + enemy.width / 2 + hitJitter, enemy.y + enemy.height);
         ctx.scale(enemy.facing * stretchX, stretchY);
         if (enemy.hitFlash > 0) {
           ctx.filter = 'brightness(0) invert(1)';
@@ -3456,24 +4021,57 @@ export class GameEngine {
 
     // 7. Estela visual del arco de combate y jugador
     this.renderMeleeSweepVfx(ctx);
-    this.renderPlayer(ctx);
+    this.renderPlayer(ctx, nowSec);
 
-    // 8. Partículas y textos flotantes
-    for (const p of this.particles) {
-      ctx.globalAlpha = Math.max(0, p.life / p.maxLife);
-      ctx.fillStyle = p.color;
-      ctx.fillRect(Math.round(p.x), Math.round(p.y), p.size, p.size);
+    // 8. Ondas de impacto, partículas (chispas/polvo) y textos flotantes
+    for (const ring of this.impactRings) {
+      const alpha = Math.max(0, ring.life / ring.maxLife);
+      ctx.save();
+      ctx.globalCompositeOperation = 'lighter';
+      ctx.globalAlpha = alpha * 0.78;
+      ctx.strokeStyle = ring.color;
+      ctx.lineWidth = (ring.lineWidth ?? 2) * (0.4 + alpha * 0.6);
+      ctx.beginPath();
+      ctx.arc(Math.round(ring.x), Math.round(ring.y), ring.radius, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
     }
-    ctx.globalAlpha = 1;
 
-    ctx.font = 'bold 12px "JetBrains Mono", monospace';
+    for (const p of this.particles) {
+      const alpha = Math.max(0, p.life / p.maxLife);
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      if (p.glow) {
+        ctx.globalCompositeOperation = 'lighter';
+      }
+      ctx.fillStyle = p.color;
+      if (p.shape === 'spark') {
+        const ang = Math.atan2(p.vy, p.vx);
+        const len = Math.max(p.size, Math.min(9, Math.hypot(p.vx, p.vy) * 0.032));
+        ctx.translate(Math.round(p.x), Math.round(p.y));
+        ctx.rotate(ang);
+        ctx.fillRect(-len * 0.5, -Math.max(1, p.size * 0.35), len, Math.max(1.5, p.size * 0.7));
+      } else {
+        ctx.fillRect(Math.round(p.x), Math.round(p.y), p.size, p.size);
+      }
+      ctx.restore();
+    }
+
     ctx.textAlign = 'center';
     for (const ft of this.floatingTexts) {
-      ctx.globalAlpha = Math.max(0, ft.life / ft.maxLife);
+      const progress = 1 - Math.max(0, ft.life / ft.maxLife);
+      const alpha = Math.min(1, (ft.life / ft.maxLife) * 1.4);
+      const popScale = progress < 0.22 ? 1.32 - (progress / 0.22) * 0.32 : 1;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.translate(Math.round(ft.x), Math.round(ft.y));
+      ctx.scale(popScale, popScale);
+      ctx.font = 'bold 12px "JetBrains Mono", monospace';
       ctx.fillStyle = '#0f172a';
-      ctx.fillText(ft.text, Math.round(ft.x) + 1, Math.round(ft.y) + 1);
+      ctx.fillText(ft.text, 1, 1);
       ctx.fillStyle = ft.color;
-      ctx.fillText(ft.text, Math.round(ft.x), Math.round(ft.y));
+      ctx.fillText(ft.text, 0, 0);
+      ctx.restore();
     }
     ctx.globalAlpha = 1;
 
@@ -3497,71 +4095,132 @@ export class GameEngine {
     }
   }
 
+  private renderGroundShadow(
+    ctx: CanvasRenderingContext2D,
+    centerX: number,
+    feetY: number,
+    baseWidth: number
+  ) {
+    const tx = Math.floor(centerX / TILE_SIZE);
+    const startTy = Math.floor(feetY / TILE_SIZE);
+    for (let dy = 0; dy <= 2; dy++) {
+      const ty = startTy + dy;
+      if (this.isSolidAt(tx, ty)) {
+        const groundY = ty * TILE_SIZE;
+        const heightGap = Math.max(0, groundY - feetY);
+        if (heightGap > TILE_SIZE * 2.2) return;
+        const scale = Math.max(0.35, 1 - heightGap / (TILE_SIZE * 2.4));
+        ctx.save();
+        ctx.fillStyle = `rgba(5, 10, 20, ${(0.34 * scale).toFixed(2)})`;
+        ctx.beginPath();
+        ctx.ellipse(
+          Math.round(centerX),
+          groundY + 1,
+          Math.max(4, baseWidth * 0.45 * scale),
+          Math.max(1.5, 2.8 * scale),
+          0,
+          0,
+          Math.PI * 2
+        );
+        ctx.fill();
+        ctx.restore();
+        return;
+      }
+    }
+  }
+
   private renderMeleeSweepVfx(ctx: CanvasRenderingContext2D) {
     if (!this.activeSwingIsMelee || this.player.swingTimer <= 0) return;
     const p = this.player;
     const progress = 1 - p.swingTimer / Math.max(0.01, p.swingDuration);
-    const alpha = Math.max(0, (1 - progress) * 0.55);
+    const alpha = Math.max(0, 1 - Math.pow(progress, 1.35));
 
     const pcx = Math.round(p.x + p.width / 2);
     const pcy = Math.round(p.y + p.height / 2);
     const halfArc = p.swingArcRad / 2;
-    const startAngle = p.swingAimAngle - halfArc;
-    const endAngle = p.swingAimAngle + halfArc;
-    const r = p.swingRangePx * (0.88 + progress * 0.12);
+    const dirSign = Math.cos(p.swingAimAngle) >= 0 ? 1 : -1;
+    const startAngle = p.swingAimAngle - dirSign * halfArc;
+    const sweepEndAngle = p.swingAimAngle + dirSign * (-halfArc + Math.min(1, progress * 1.15) * p.swingArcRad);
+    const arcMin = Math.min(startAngle, sweepEndAngle);
+    const arcMax = Math.max(startAngle, sweepEndAngle);
+    const outerR = p.swingRangePx * (0.9 + progress * 0.11);
+    const innerR = outerR * 0.56;
 
     ctx.save();
-    // Relleno sutil del arco de barrido
+    ctx.globalCompositeOperation = 'lighter';
+
+    // Media luna luminosa del tajo
     ctx.beginPath();
-    ctx.moveTo(pcx, pcy);
-    ctx.arc(pcx, pcy, r, startAngle, endAngle);
+    ctx.arc(pcx, pcy, outerR, arcMin, arcMax);
+    ctx.arc(pcx, pcy, innerR, arcMax, arcMin, true);
     ctx.closePath();
-    ctx.fillStyle = `rgba(254, 240, 138, ${(alpha * 0.28).toFixed(3)})`;
+    ctx.globalAlpha = alpha * 0.85;
+    ctx.fillStyle = this.swingTrailGlow;
     ctx.fill();
 
-    // Borde exterior luminoso del filo
+    // Filo exterior blanco/tintado de alto contraste
     ctx.beginPath();
-    ctx.arc(pcx, pcy, r - 2, startAngle, endAngle);
-    ctx.strokeStyle = `rgba(255, 251, 235, ${alpha.toFixed(3)})`;
-    ctx.lineWidth = 3;
+    ctx.arc(pcx, pcy, outerR - 1.5, arcMin, arcMax);
+    ctx.globalAlpha = alpha * 0.92;
+    ctx.strokeStyle = this.swingTrailColor;
+    ctx.lineWidth = 3.2;
     ctx.stroke();
+
+    // Destello fino interior
+    ctx.beginPath();
+    ctx.arc(pcx, pcy, outerR * 0.78, arcMin, arcMax);
+    ctx.globalAlpha = alpha * 0.45;
+    ctx.strokeStyle = '#ffffff';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
     ctx.restore();
   }
 
-  private renderPlayer(ctx: CanvasRenderingContext2D) {
+  private renderPlayer(ctx: CanvasRenderingContext2D, nowSec: number) {
     const p = this.player;
+    this.renderGroundShadow(ctx, p.x + p.width / 2, p.y + p.height, p.width + 4);
+
     if (p.invulnTimer > 0 && Math.floor(p.invulnTimer * 18) % 2 === 0) {
       ctx.globalAlpha = 0.55;
     }
 
-    let sprite = this.atlas.playerIdle;
+    const charSprites = this.atlas.players[this.characterId] ?? this.atlas.players.explorer;
+    let sprite = charSprites.idle;
+    const isMoving = Math.abs(p.vx) > 20;
     if (!p.onGround) {
-      sprite = this.atlas.playerJump;
-    } else if (Math.abs(p.vx) > 20) {
-      sprite = Math.floor(p.walkCycle) % 2 === 0 ? this.atlas.playerWalkA : this.atlas.playerWalkB;
+      sprite = charSprites.jump;
+    } else if (isMoving) {
+      sprite = Math.floor(p.walkCycle) % 2 === 0 ? charSprites.walkA : charSprites.walkB;
     }
 
+    const walkBob = p.onGround && isMoving ? Math.abs(Math.sin(p.walkCycle * Math.PI * 0.5)) * 1.8 : 0;
+    const idleBreathY = p.onGround && !isMoving ? 1 + Math.sin(nowSec * 3.6) * 0.022 : 1;
+    const idleBreathX = p.onGround && !isMoving ? 1 - Math.sin(nowSec * 3.6) * 0.014 : 1;
+
     const centerX = Math.round(p.x + p.width / 2);
-    const centerY = Math.round(p.y + p.height / 2);
+    const feetY = Math.round(p.y + p.height - walkBob);
+    const centerY = Math.round(p.y + p.height / 2 - walkBob);
 
     ctx.save();
-    ctx.translate(centerX, centerY);
-    ctx.scale(p.facing, 1);
+    ctx.translate(centerX, feetY);
+    ctx.rotate(this.playerLeanAngle);
+    ctx.scale(p.facing * this.playerSquashX * idleBreathX, this.playerSquashY * idleBreathY);
     if (this.playerBurnTimer > 0) {
       ctx.filter = 'sepia(0.8) saturate(3) hue-rotate(-25deg) brightness(1.15)';
     }
-    ctx.drawImage(sprite, -10, -18, 20, 36);
+    ctx.drawImage(sprite, -10, -36, 20, 36);
     const armorOrder: ArmorSlotType[] = ['boots', 'chestplate', 'helmet'];
     for (const slotType of armorOrder) {
       const pieceId = this.armor[slotType];
       const mat = pieceId ? ITEM_DEFS[pieceId]?.armorMaterial : undefined;
       if (mat) {
-        ctx.drawImage(this.atlas.armorOverlays[mat][slotType], -10, -18, 20, 36);
+        ctx.drawImage(this.atlas.armorOverlays[mat][slotType], -10, -36, 20, 36);
       }
     }
     ctx.restore();
 
-    // Dibujar ítem equipado al golpear (orientado al cursor) o en reposo
+    // Dibujar ítem equipado al golpear (con estela fantasma y orientación al cursor) o en reposo
     const activeSlot = this.inventory[this.selectedSlot];
     if (activeSlot.itemId) {
       const itemSprite = this.atlas.items[activeSlot.itemId];
@@ -3572,14 +4231,28 @@ export class GameEngine {
           const dirSign = Math.cos(p.swingAimAngle) >= 0 ? 1 : -1;
           const worldAngle = p.swingAimAngle + dirSign * (-halfArc + t * halfArc * 2);
 
+          // Estela fantasma de 2 pasos detrás del arma durante el tajo
+          for (let ghost = 2; ghost >= 1; ghost--) {
+            const gt = Math.max(0, t - ghost * 0.14);
+            const ghostAngle = p.swingAimAngle + dirSign * (-halfArc + gt * halfArc * 2);
+            ctx.save();
+            ctx.globalAlpha = ghost === 1 ? 0.34 : 0.16;
+            ctx.translate(centerX, centerY + 1);
+            ctx.rotate(ghostAngle + Math.PI / 4);
+            ctx.drawImage(itemSprite, 4, -22, 20, 20);
+            ctx.restore();
+          }
+
           ctx.save();
           ctx.translate(centerX, centerY + 1);
           ctx.rotate(worldAngle + Math.PI / 4);
           ctx.drawImage(itemSprite, 4, -22, 20, 20);
           ctx.restore();
         } else {
+          const idleItemBob = p.onGround ? Math.sin(nowSec * 3.6 + 0.5) * 0.8 : 0;
           ctx.save();
-          ctx.translate(centerX, centerY);
+          ctx.translate(centerX, centerY + idleItemBob);
+          ctx.rotate(this.playerLeanAngle * 0.7);
           ctx.scale(p.facing, 1);
           ctx.drawImage(itemSprite, 3, -4, 14, 14);
           ctx.restore();

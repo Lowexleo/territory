@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
+  ArrowDown,
   ArrowUp,
   Backpack,
   ChevronLeft,
@@ -21,6 +22,8 @@ import {
   Shield,
   Sun,
   Swords,
+  Trash2,
+  Users,
   Utensils,
   Volume2,
   VolumeX,
@@ -32,6 +35,7 @@ import { GameEngine } from '../game/engine';
 import { getSpriteAtlas } from '../game/sprites';
 import {
   ArmorSlotType,
+  CHARACTER_DEFS,
   CRAFTING_RECIPES,
   HOTBAR_SIZE,
   HudSnapshot,
@@ -41,7 +45,9 @@ import {
   MATERIAL_BASE_VALUES,
   getSlotAxePower,
   getSlotMeleeDamage,
+  isValuableItem,
 } from '../game/types';
+import { CharacterSelector } from './CharacterSelector';
 
 interface HUDProps {
   engine: GameEngine | null;
@@ -106,7 +112,11 @@ export const HUD: React.FC<HUDProps> = ({
 }) => {
   const [selectedSlotRef, setSelectedSlotRef] = useState<SlotSelection | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [confirmTrash, setConfirmTrash] = useState(false);
+  const [trashDragOver, setTrashDragOver] = useState(false);
+  const [draggedSlot, setDraggedSlot] = useState<SlotSelection | null>(null);
   const [saveFeedback, setSaveFeedback] = useState(false);
+  const [characterModalOpen, setCharacterModalOpen] = useState(false);
   const [muted, setMuted] = useState(soundEngine.muted);
   const [touchEnabled, setTouchEnabled] = useState<boolean>(() => detectTouchDevice());
 
@@ -129,6 +139,7 @@ export const HUD: React.FC<HUDProps> = ({
 
   useEffect(() => {
     if (hud.inventoryOpen) {
+      setCharacterModalOpen(false);
       movePointerIdRef.current = null;
       jumpPointerIdRef.current = null;
       primaryPointerIdRef.current = null;
@@ -139,8 +150,26 @@ export const HUD: React.FC<HUDProps> = ({
       setJumpPressed(false);
       setPrimaryPressed(false);
       setSecondaryPressed(false);
+    } else {
+      setConfirmTrash(false);
+      setTrashDragOver(false);
+      setDraggedSlot(null);
     }
   }, [hud.inventoryOpen, engine]);
+
+  const activeTargetKey = selectedSlotRef
+    ? `${selectedSlotRef.source}:${selectedSlotRef.index}`
+    : `inv:${hud.selectedSlot}`;
+
+  useEffect(() => {
+    setConfirmTrash(false);
+  }, [activeTargetKey]);
+
+  useEffect(() => {
+    if (!confirmTrash) return;
+    const t = setTimeout(() => setConfirmTrash(false), 3000);
+    return () => clearTimeout(t);
+  }, [confirmTrash]);
 
   const atlas = useMemo(() => {
     if (typeof document === 'undefined') return null;
@@ -254,6 +283,76 @@ export const HUD: React.FC<HUDProps> = ({
         engine.consumeFoodItem(idx);
       }
     }
+  };
+
+  const getSlotBySelection = (sel: SlotSelection): InventorySlot | null => {
+    if (sel.source === 'chest') {
+      return hud.activeChestSlots?.[sel.index] ?? null;
+    }
+    return hud.inventory[sel.index] ?? null;
+  };
+
+  const handleDropAction = (dropAll: boolean, explicitTarget?: SlotSelection) => {
+    if (!engine) return;
+    const target: SlotSelection = explicitTarget ??
+      selectedSlotRef ?? { source: 'inv', index: hud.selectedSlot };
+    const slot = getSlotBySelection(target);
+    if (!slot?.itemId || slot.count <= 0) return;
+
+    const willEmpty = dropAll || slot.count <= 1 || !ITEM_DEFS[slot.itemId].stackable;
+    if (target.source === 'chest') {
+      engine.dropChestItem(target.index, dropAll);
+    } else {
+      engine.dropInventoryItem(target.index, dropAll);
+    }
+    setConfirmTrash(false);
+    if (willEmpty && selectedSlotRef?.source === target.source && selectedSlotRef.index === target.index) {
+      setSelectedSlotRef(null);
+    }
+  };
+
+  const handleTrashAction = (explicitTarget?: SlotSelection) => {
+    if (!engine) return;
+    const target: SlotSelection = explicitTarget ??
+      selectedSlotRef ?? { source: 'inv', index: hud.selectedSlot };
+    const slot = getSlotBySelection(target);
+    if (!slot?.itemId || slot.count <= 0) return;
+
+    const needsConfirm = isValuableItem(slot.itemId);
+    if (needsConfirm && !confirmTrash) {
+      setSelectedSlotRef(target);
+      setConfirmTrash(true);
+      return;
+    }
+
+    if (target.source === 'chest') {
+      engine.trashChestItem(target.index);
+    } else {
+      engine.trashInventoryItem(target.index);
+    }
+    setConfirmTrash(false);
+    if (selectedSlotRef?.source === target.source && selectedSlotRef.index === target.index) {
+      setSelectedSlotRef(null);
+    }
+  };
+
+  const handleDragDropBetween = (dest: SlotSelection) => {
+    if (!engine || !draggedSlot) return;
+    if (draggedSlot.source === dest.source && draggedSlot.index === dest.index) {
+      setDraggedSlot(null);
+      return;
+    }
+    if (draggedSlot.source === 'inv' && dest.source === 'inv') {
+      engine.swapInventorySlots(draggedSlot.index, dest.index);
+    } else if (draggedSlot.source === 'chest' && dest.source === 'chest') {
+      engine.swapChestSlots(draggedSlot.index, dest.index);
+    } else if (draggedSlot.source === 'inv' && dest.source === 'chest') {
+      engine.swapInventoryAndChestSlot(draggedSlot.index, dest.index, false);
+    } else if (draggedSlot.source === 'chest' && dest.source === 'inv') {
+      engine.swapInventoryAndChestSlot(dest.index, draggedSlot.index, true);
+    }
+    setDraggedSlot(null);
+    setSelectedSlotRef(null);
   };
 
   // Joystick circular táctil con zona muerta horizontal del 15%
@@ -399,19 +498,45 @@ export const HUD: React.FC<HUDProps> = ({
 
   const renderHotbar = (compact: boolean) => (
     <div className="flex flex-col items-center gap-1 max-w-full">
-      <div className="text-[11px] sm:text-xs font-semibold text-slate-100 bg-slate-900/85 border border-slate-700/70 px-2.5 py-0.5 rounded-md shadow truncate max-w-[300px] font-mono-tabular">
-        {activeItemDef ? (
-          <>
-            <span>{activeItemDef.name}</span>
-            {(activeItemDef.category === 'sword' || activeItemDef.category === 'axe') && (
-              <span className="text-amber-300"> · ATK {getSlotMeleeDamage(activeSlot)}</span>
+      <div className="flex items-center gap-1.5 max-w-[calc(100vw-1.5rem)]">
+        <div className="text-[11px] sm:text-xs font-semibold text-slate-100 bg-slate-900/85 border border-slate-700/70 px-2.5 py-0.5 rounded-md shadow truncate max-w-[240px] sm:max-w-[300px] font-mono-tabular">
+          {activeItemDef ? (
+            <>
+              <span>{activeItemDef.name}</span>
+              {(activeItemDef.category === 'sword' || activeItemDef.category === 'axe') && (
+                <span className="text-amber-300"> · ATK {getSlotMeleeDamage(activeSlot)}</span>
+              )}
+              {activeItemDef.category === 'axe' && (
+                <span className="text-emerald-300"> · Tala {getSlotAxePower(activeSlot)}</span>
+              )}
+            </>
+          ) : (
+            'Mano vacía'
+          )}
+        </div>
+
+        {activeItemDef && !hud.inventoryOpen && (
+          <div className="pointer-events-auto flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => engine?.dropInventoryItem(hud.selectedSlot, false)}
+              title="Soltar 1 al mundo (Tecla Q)"
+              className="touch-manipulation flex items-center gap-1 px-2 py-0.5 text-[11px] font-semibold rounded-md bg-slate-900/90 text-amber-300 border border-slate-700/80 hover:bg-slate-800 hover:border-amber-400/60 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <ArrowDown className="w-3 h-3 shrink-0" />
+              <span>Soltar</span>
+            </button>
+            {activeSlot && activeSlot.count > 1 && (
+              <button
+                type="button"
+                onClick={() => engine?.dropInventoryItem(hud.selectedSlot, true)}
+                title="Soltar todo el stack al mundo (Shift+Q)"
+                className="touch-manipulation px-1.5 py-0.5 text-[10px] font-semibold rounded-md bg-slate-900/90 text-slate-200 border border-slate-700/80 hover:bg-slate-800 hover:border-amber-400/60 transition-colors cursor-pointer whitespace-nowrap shrink-0 font-mono-tabular"
+              >
+                ×{activeSlot.count}
+              </button>
             )}
-            {activeItemDef.category === 'axe' && (
-              <span className="text-emerald-300"> · Tala {getSlotAxePower(activeSlot)}</span>
-            )}
-          </>
-        ) : (
-          'Mano vacía'
+          </div>
         )}
       </div>
 
@@ -491,6 +616,13 @@ export const HUD: React.FC<HUDProps> = ({
             </div>
 
             <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] sm:text-xs text-slate-400">
+              <span
+                className="font-semibold"
+                style={{ color: CHARACTER_DEFS[hud.characterId]?.accentColor ?? '#3b82f6' }}
+              >
+                {CHARACTER_DEFS[hud.characterId]?.name ?? 'Explorador'}
+              </span>
+              <span aria-hidden="true">·</span>
               <span>{hud.depthLabel}</span>
               <span aria-hidden="true">·</span>
               <span className="inline-flex items-center gap-1 text-sky-300 font-mono-tabular">
@@ -518,6 +650,7 @@ export const HUD: React.FC<HUDProps> = ({
               type="button"
               onClick={() => {
                 setSelectedSlotRef(null);
+                setCharacterModalOpen(false);
                 engine?.toggleInventory();
               }}
               className={`flex items-center gap-1.5 px-2.5 py-2 sm:px-3 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
@@ -529,6 +662,25 @@ export const HUD: React.FC<HUDProps> = ({
               <Backpack className="w-4 h-4 shrink-0" />
               <span className="hidden sm:inline">Inventario (E)</span>
               <span className="sm:hidden">Mochila</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (hud.inventoryOpen) {
+                  engine?.toggleInventory(false);
+                }
+                setCharacterModalOpen((prev) => !prev);
+              }}
+              title="Cambiar personaje sin perder el mundo ni el inventario"
+              className={`flex items-center gap-1.5 px-2.5 py-2 sm:px-3 text-xs font-semibold rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                characterModalOpen
+                  ? 'bg-amber-500 text-slate-950 border-amber-400'
+                  : 'bg-slate-900/90 text-slate-100 border-slate-700/80 hover:bg-slate-800'
+              }`}
+            >
+              <Users className="w-4 h-4 shrink-0 text-amber-300" />
+              <span className="hidden sm:inline">Personaje</span>
             </button>
 
             <button
@@ -617,10 +769,39 @@ export const HUD: React.FC<HUDProps> = ({
         </div>
 
         {/* En modo táctil, ubicar la hotbar compacta arriba al centro para evitar solaparse con los pads inferiores */}
-        {touchEnabled && !hud.inventoryOpen && (
+        {touchEnabled && !hud.inventoryOpen && !characterModalOpen && (
           <div className="flex justify-center pt-0.5">{renderHotbar(true)}</div>
         )}
       </div>
+
+      {/* Modal de Cambio de Personaje en Partida */}
+      {characterModalOpen && !hud.inventoryOpen && (
+        <div className="pointer-events-auto self-center w-full max-w-2xl max-h-[82vh] overflow-y-auto bg-slate-900/95 border border-slate-700 rounded-xl p-4 sm:p-5 shadow-2xl backdrop-blur-md">
+          <div className="flex items-center justify-between pb-3 mb-4 border-b border-slate-800">
+            <div>
+              <h2 className="font-display text-base sm:text-lg font-bold text-slate-100">
+                Cambiar de Personaje
+              </h2>
+              <p className="text-xs text-slate-400">
+                Conserva tu mundo, cofres, armadura equipada e inventario sin duplicar objetos.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setCharacterModalOpen(false)}
+              aria-label="Cerrar selector de personaje"
+              className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <CharacterSelector
+            selectedId={hud.characterId}
+            onSelect={(id) => engine?.setCharacter(id, true)}
+          />
+        </div>
+      )}
 
       {/* Modal de Inventario, Cofre y Crafteo (E / Esc) */}
       {hud.inventoryOpen && (
@@ -677,10 +858,26 @@ export const HUD: React.FC<HUDProps> = ({
                     <button
                       key={idx}
                       type="button"
+                      draggable={!!slot.itemId}
+                      onDragStart={(e) => {
+                        if (!slot.itemId) return;
+                        setDraggedSlot({ source: 'inv', index: idx });
+                        e.dataTransfer.effectAllowed = 'move';
+                        e.dataTransfer.setData('text/plain', `inv:${idx}`);
+                      }}
+                      onDragEnd={() => {
+                        setDraggedSlot(null);
+                        setTrashDragOver(false);
+                      }}
+                      onDragOver={(e) => e.preventDefault()}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        handleDragDropBetween({ source: 'inv', index: idx });
+                      }}
                       onClick={(e) => handleInventorySlotClick(idx, e)}
                       onContextMenu={(e) => handleSlotContextAction('inv', idx, e)}
                       title={formatSlotTooltip(slot, 'Vacío')}
-                      className={`relative aspect-square rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
+                      className={`touch-manipulation relative aspect-square rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
                         isSwapSelected
                           ? 'border-amber-400 bg-amber-500/20'
                           : isHotbar
@@ -710,8 +907,8 @@ export const HUD: React.FC<HUDProps> = ({
                 })}
               </div>
 
-              {/* Ranuras de Armadura Equipable */}
-              <div className="mb-3 p-2.5 rounded-lg bg-slate-950/65 border border-slate-800 flex flex-wrap items-center justify-between gap-3">
+              {/* Ranuras de Armadura Equipable + Ranura de Papelera */}
+              <div className="mt-2.5 mb-3 p-2.5 rounded-lg bg-slate-950/65 border border-slate-800 flex flex-wrap items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
                   {ARMOR_SLOT_META.map(({ key, label }) => {
                     const equippedId = hud.armor[key];
@@ -731,7 +928,7 @@ export const HUD: React.FC<HUDProps> = ({
                             ? `${equippedDef.name} (+${equippedDef.defense ?? 0} Def) · Clic para quitar`
                             : `Ranura de ${label} vacía`
                         }
-                        className={`relative w-12 h-12 rounded-lg border flex flex-col items-center justify-center transition-colors cursor-pointer ${
+                        className={`touch-manipulation relative w-12 h-12 rounded-lg border flex flex-col items-center justify-center transition-colors cursor-pointer ${
                           equippedId
                             ? 'border-sky-500/70 bg-slate-800/90 hover:border-sky-400'
                             : 'border-slate-700/80 bg-slate-900/70 hover:border-slate-500'
@@ -752,6 +949,43 @@ export const HUD: React.FC<HUDProps> = ({
                       </button>
                     );
                   })}
+
+                  {/* Ranura de Papelera (Clic / Toque o Arrastrar) */}
+                  <button
+                    type="button"
+                    disabled={!inspectedDef && !draggedSlot}
+                    onClick={() => handleTrashAction()}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setTrashDragOver(true);
+                    }}
+                    onDragLeave={() => setTrashDragOver(false)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      setTrashDragOver(false);
+                      if (draggedSlot) {
+                        handleTrashAction(draggedSlot);
+                        setDraggedSlot(null);
+                      }
+                    }}
+                    title={
+                      confirmTrash
+                        ? 'Toca de nuevo para confirmar el descarte definitivo'
+                        : 'Papelera: toca o arrastra aquí un objeto para descartarlo'
+                    }
+                    className={`touch-manipulation relative w-12 h-12 rounded-lg border border-dashed flex flex-col items-center justify-center transition-colors ${
+                      trashDragOver || confirmTrash
+                        ? 'border-rose-400 bg-rose-500/25 text-rose-200 cursor-pointer'
+                        : inspectedDef
+                        ? 'border-rose-500/60 bg-slate-900/80 text-rose-300 hover:border-rose-400 hover:bg-rose-500/15 cursor-pointer'
+                        : 'border-slate-700/70 bg-slate-900/50 text-slate-600 cursor-not-allowed'
+                    }`}
+                  >
+                    <Trash2 className="w-4 h-4 pointer-events-none" />
+                    <span className="text-[9px] leading-none mt-0.5 font-semibold">
+                      {confirmTrash ? '¿Seguro?' : 'Papelera'}
+                    </span>
+                  </button>
                 </div>
 
                 <div className="text-right">
@@ -765,11 +999,11 @@ export const HUD: React.FC<HUDProps> = ({
                 </div>
               </div>
 
-              {/* Detalle del slot seleccionado o activo + acción rápida de comida/armadura */}
-              <div className="mt-3 p-3 rounded-lg bg-slate-950/70 border border-slate-800 min-h-[60px] flex items-center justify-between gap-3">
-                {!inspectedDef ? (
+              {/* Detalle del slot seleccionado o activo + acciones rápidas (Consumir / Equipar / Soltar / Descartar) */}
+              <div className="mt-3 p-3 rounded-lg bg-slate-950/70 border border-slate-800 min-h-[68px] flex flex-col gap-2.5">
+                {!inspectedDef || !inspectedSlot.slot?.itemId ? (
                   <p className="text-xs text-slate-500">
-                    Selecciona un objeto para ver sus propiedades.
+                    Selecciona un objeto para ver sus propiedades, soltarlo o descartarlo.
                   </p>
                 ) : (
                   <>
@@ -808,43 +1042,86 @@ export const HUD: React.FC<HUDProps> = ({
                         {inspectedDef.description}
                       </p>
                     </div>
-                    {inspectedDef.category === 'consumable' &&
-                      inspectedDef.healAmount &&
-                      inspectedSlot.invIndex !== null && (
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {inspectedDef.category === 'consumable' &&
+                        inspectedDef.healAmount &&
+                        inspectedSlot.invIndex !== null && (
+                          <button
+                            type="button"
+                            disabled={hud.foodCooldown > 0 || hud.hp >= hud.maxHp}
+                            onClick={() => {
+                              if (inspectedSlot.invIndex !== null) {
+                                engine?.consumeFoodItem(inspectedSlot.invIndex);
+                              }
+                            }}
+                            className={`touch-manipulation flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap shrink-0 transition-colors ${
+                              hud.foodCooldown <= 0 && hud.hp < hud.maxHp
+                                ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400 cursor-pointer'
+                                : 'bg-slate-800 text-slate-500 cursor-not-allowed'
+                            }`}
+                          >
+                            <Utensils className="w-3.5 h-3.5 shrink-0" />
+                            <span>Consumir (+{inspectedDef.healAmount} HP)</span>
+                          </button>
+                        )}
+                      {inspectedDef.category === 'armor' &&
+                        inspectedSlot.invIndex !== null && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (inspectedSlot.invIndex !== null) {
+                                engine?.equipArmorFromInventory(inspectedSlot.invIndex);
+                                setSelectedSlotRef(null);
+                              }
+                            }}
+                            className="touch-manipulation flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap shrink-0 bg-sky-500 text-slate-950 hover:bg-sky-400 transition-colors cursor-pointer"
+                          >
+                            <Shield className="w-3.5 h-3.5 shrink-0" />
+                            <span>Equipar (+{inspectedDef.defense ?? 0} Def)</span>
+                          </button>
+                        )}
+
+                      <button
+                        type="button"
+                        onClick={() => handleDropAction(false)}
+                        title="Soltar 1 unidad al suelo"
+                        className="touch-manipulation flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap shrink-0 bg-slate-800 text-amber-300 border border-slate-700 hover:border-amber-400/70 hover:bg-slate-700/80 transition-colors cursor-pointer"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5 shrink-0" />
+                        <span>{inspectedSlot.slot.count > 1 ? 'Soltar 1' : 'Soltar'}</span>
+                      </button>
+
+                      {inspectedSlot.slot.count > 1 && (
                         <button
                           type="button"
-                          disabled={hud.foodCooldown > 0 || hud.hp >= hud.maxHp}
-                          onClick={() => {
-                            if (inspectedSlot.invIndex !== null) {
-                              engine?.consumeFoodItem(inspectedSlot.invIndex);
-                            }
-                          }}
-                          className={`flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap shrink-0 transition-colors ${
-                            hud.foodCooldown <= 0 && hud.hp < hud.maxHp
-                              ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400 cursor-pointer'
-                              : 'bg-slate-800 text-slate-500 cursor-not-allowed'
-                          }`}
+                          onClick={() => handleDropAction(true)}
+                          title="Soltar todo el stack al suelo"
+                          className="touch-manipulation flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap shrink-0 bg-slate-800 text-slate-200 border border-slate-700 hover:border-amber-400/70 hover:bg-slate-700/80 transition-colors cursor-pointer font-mono-tabular"
                         >
-                          <Utensils className="w-3.5 h-3.5 shrink-0" />
-                          <span>Consumir (+{inspectedDef.healAmount} HP)</span>
+                          <ArrowDown className="w-3.5 h-3.5 shrink-0" />
+                          <span>Soltar Todo ({inspectedSlot.slot.count})</span>
                         </button>
                       )}
-                    {inspectedDef.category === 'armor' &&
-                      inspectedSlot.invIndex !== null && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (inspectedSlot.invIndex !== null) {
-                              engine?.equipArmorFromInventory(inspectedSlot.invIndex);
-                              setSelectedSlotRef(null);
-                            }
-                          }}
-                          className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap shrink-0 bg-sky-500 text-slate-950 hover:bg-sky-400 transition-colors cursor-pointer"
-                        >
-                          <Shield className="w-3.5 h-3.5 shrink-0" />
-                          <span>Equipar (+{inspectedDef.defense ?? 0} Def)</span>
-                        </button>
-                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => handleTrashAction()}
+                        title={
+                          isValuableItem(inspectedSlot.slot.itemId)
+                            ? 'Descartar definitivamente (requiere confirmación)'
+                            : 'Descartar definitivamente sin soltar al mundo'
+                        }
+                        className={`touch-manipulation ml-auto flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded-md whitespace-nowrap shrink-0 border transition-colors cursor-pointer ${
+                          confirmTrash
+                            ? 'bg-rose-600 text-white border-rose-400 hover:bg-rose-500'
+                            : 'bg-slate-900 text-rose-300 border-rose-500/40 hover:bg-rose-500/15 hover:border-rose-400'
+                        }`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>{confirmTrash ? '¿Confirmar?' : 'Descartar'}</span>
+                      </button>
+                    </div>
                   </>
                 )}
               </div>
@@ -879,10 +1156,26 @@ export const HUD: React.FC<HUDProps> = ({
                       <button
                         key={cIdx}
                         type="button"
+                        draggable={!!slot.itemId}
+                        onDragStart={(e) => {
+                          if (!slot.itemId) return;
+                          setDraggedSlot({ source: 'chest', index: cIdx });
+                          e.dataTransfer.effectAllowed = 'move';
+                          e.dataTransfer.setData('text/plain', `chest:${cIdx}`);
+                        }}
+                        onDragEnd={() => {
+                          setDraggedSlot(null);
+                          setTrashDragOver(false);
+                        }}
+                        onDragOver={(e) => e.preventDefault()}
+                        onDrop={(e) => {
+                          e.preventDefault();
+                          handleDragDropBetween({ source: 'chest', index: cIdx });
+                        }}
                         onClick={(e) => handleChestSlotClick(cIdx, e)}
                         onContextMenu={(e) => handleSlotContextAction('chest', cIdx, e)}
                         title={formatSlotTooltip(slot, 'Ranura vacía')}
-                        className={`relative aspect-square rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
+                        className={`touch-manipulation relative aspect-square rounded-md border flex items-center justify-center transition-colors cursor-pointer ${
                           isSwapSelected
                             ? 'border-amber-400 bg-amber-500/20'
                             : 'border-slate-700 bg-slate-800/80 hover:border-slate-400'
@@ -1037,7 +1330,7 @@ export const HUD: React.FC<HUDProps> = ({
       )}
 
       {/* Zona inferior: Joystick Circular Multi-Touch (móvil) o Hotbar estándar (escritorio) */}
-      {touchEnabled && !hud.inventoryOpen ? (
+      {touchEnabled && !hud.inventoryOpen && !characterModalOpen ? (
         <div className="flex items-end justify-between gap-2 pb-1">
           {/* Joystick Circular Virtual (esquina inferior izquierda) */}
           <div
@@ -1159,7 +1452,7 @@ export const HUD: React.FC<HUDProps> = ({
           </div>
         </div>
       ) : (
-        !hud.inventoryOpen && renderHotbar(false)
+        !hud.inventoryOpen && !characterModalOpen && renderHotbar(false)
       )}
     </div>
   );
